@@ -19,7 +19,15 @@ class WorkRendererGpu(
     private val log: (String) -> Unit = {},
 ) {
 
-    fun bytes(src: File, lut: CubeLut, strength: Float = Lut3DFilter.STRENGTH_FULL): ByteArray? = runCatching {
+    fun bytes(
+        src: File,
+        lut: CubeLut?,
+        strength: Float = Lut3DFilter.STRENGTH_FULL,
+        enhance: EnhanceParams? = null,
+        enhanceStrength: Float = 1f,
+    ): ByteArray? = runCatching {
+        val useEnhance = enhance != null && !enhance.isIdentity && enhanceStrength > 0.001f
+        if (!useEnhance && lut == null) return@runCatching null.also { log("work[gl]: nothing to apply") }
         val t0 = android.os.SystemClock.elapsedRealtime()
         val decoded = com.lumina.probe.ThumbDecode.sampled(src.absolutePath, target = MAX_SIDE)
             ?: return@runCatching null.also { log("work[gl]: decode fail") }
@@ -27,13 +35,14 @@ class WorkRendererGpu(
         val gpuImage = GPUImage(context)
         gpuImage.setImage(bitmap)
         val group = GPUImageFilterGroup()
-        group.addFilter(Lut3DFilter(lut, strength))
+        if (useEnhance) group.addFilter(AutoEnhanceFilter(enhance!!, enhanceStrength))
+        if (lut != null) group.addFilter(Lut3DFilter(lut, strength))
         gpuImage.setFilter(group)
         val out = gpuImage.bitmapWithFilterApplied
         val bos = java.io.ByteArrayOutputStream()
         val ok = out.compress(Bitmap.CompressFormat.JPEG, 88, bos)
         val ms = android.os.SystemClock.elapsedRealtime() - t0
-        log("work[gl]: ok=$ok in=${decoded.width}x${decoded.height} render=${bitmap.width}x${bitmap.height} out=${bos.size()}B elapsed=${ms}ms")
+        log("work[gl]: ok=$ok enhance=$useEnhance lut=${lut != null} in=${decoded.width}x${decoded.height} render=${bitmap.width}x${bitmap.height} out=${bos.size()}B elapsed=${ms}ms")
         bos.toByteArray()
     }.getOrElse { e ->
         log("work[gl]: FAILED ${e.javaClass.simpleName}: ${e.message}")

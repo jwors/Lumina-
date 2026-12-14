@@ -706,6 +706,19 @@ private fun GalleryPage(
             )
             Modifier.weight(1f).let { Spacer(modifier = it) }
             Text(
+                "✦ 智能选片",
+                fontSize = 11.sp,
+                color = AccentDeep,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .padding(end = 8.dp)
+                    .luminaClickable(pressScale = 0.92f, haptic = LuminaHaptic.Tick) {
+                        controller.smartSelect(selectedOnly = state.passSelectedNames.isNotEmpty())
+                    }
+                    .background(PillActive, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
+            )
+            Text(
                 "${state.galleryItems.count { isJpegName(it.name) }} JPEG · " +
                     "${state.galleryItems.count { !isJpegName(it.name) }} NEF",
                 fontSize = 11.sp, color = CreamFaint,
@@ -853,6 +866,13 @@ private fun SmartFeedPage(modifier: Modifier = Modifier, state: ProbeUiState) {
     }
 }
 
+/** 图库缩略/查看器的一张图加载态：NEF 走内嵌预览，失败不再无限转圈。 */
+private sealed interface ThumbLoad {
+    data object Loading : ThumbLoad
+    data class Ready(val bitmap: android.graphics.Bitmap) : ThumbLoad
+    data object Missing : ThumbLoad
+}
+
 /** 网格方格卡：缩略/RAW 占位 + Work/⚡ 徽标 + 勾选圈（M3-01）。 */
 @Composable
 private fun GalleryCell(
@@ -862,7 +882,7 @@ private fun GalleryCell(
     onOpen: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val isUntouchable = !isJpegName(gi.name) && gi.workRelPath == null
+    val isRaw = gi.name.uppercase().let { it.endsWith(".NEF") || it.endsWith(".NRW") }
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -874,39 +894,43 @@ private fun GalleryCell(
             ) { onOpen() }
             .background(CardBg),
     ) {
-        when {
-            isUntouchable -> {
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text("RAW", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = InkTeal)
-                    Text("胶片框", fontSize = 10.sp, color = SageText)
-                }
+        val src = gi.workRelPath ?: gi.fallbackRelPath ?: gi.relPath
+        val cacheKey = ThumbCache.thumbKey(src)
+        val load by produceState<ThumbLoad>(ThumbLoad.Loading, key1 = cacheKey, key2 = gi.workRev) {
+            val hit = ThumbCache.get<android.graphics.Bitmap>(cacheKey)
+            if (hit != null) {
+                value = ThumbLoad.Ready(hit)
+                return@produceState
             }
-            else -> {
-                val src = gi.workRelPath ?: gi.relPath
-                val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = src, key2 = gi.workRev) {
-                    val hit = ThumbCache.get<android.graphics.Bitmap>(src)
-                    if (hit != null) { value = hit; return@produceState }
-                    value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        ThumbDecode.sampled(java.io.File(context.filesDir, src).absolutePath, target = 256)
-                            ?.also { ThumbCache.put(src, it, it.byteCount.toLong()) }
-                    }
-                }
-                bitmap?.let {
-                    Image(
-                        bitmap = it.asImageBitmap(),
-                        contentDescription = gi.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } ?: CircularProgressIndicator(
-                    modifier = Modifier
-                        .size(24.dp)
-                        .align(Alignment.Center),
-                    color = InkTeal, trackColor = DividerCream, strokeWidth = 2.dp,
-                )
+            val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                ThumbDecode.sampled(java.io.File(context.filesDir, src).absolutePath, target = 256)
+            }
+            value = if (bmp != null) {
+                ThumbCache.put(cacheKey, bmp, bmp.byteCount.toLong())
+                ThumbLoad.Ready(bmp)
+            } else {
+                ThumbLoad.Missing
+            }
+        }
+        when (val state = load) {
+            is ThumbLoad.Ready -> Image(
+                bitmap = state.bitmap.asImageBitmap(),
+                contentDescription = gi.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            ThumbLoad.Loading -> CircularProgressIndicator(
+                modifier = Modifier
+                    .size(24.dp)
+                    .align(Alignment.Center),
+                color = InkTeal, trackColor = DividerCream, strokeWidth = 2.dp,
+            )
+            ThumbLoad.Missing -> Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(if (isRaw) "RAW" else "无法预览", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = InkTeal)
+                Text(if (isRaw) "无内嵌预览" else "格式不支持", fontSize = 10.sp, color = SageText)
             }
         }
         // 徽标：Work 成片 / 智能结果（沿用 M2 数据层语义，视觉口径对齐 mockup v3）
@@ -1201,7 +1225,7 @@ private fun ShareSheetBody(gi: GalleryItem, controller: ProbeController) {
     val workPath = gi.workRelPath
     val preview by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = "${gi.relPath}-$mode") {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val path = workPath ?: gi.relPath
+            val path = workPath ?: gi.fallbackRelPath ?: gi.relPath
             val bmp = ThumbCache.get<android.graphics.Bitmap>("share-$path-$mode")
                 ?: ThumbDecode.sampled(java.io.File(context.filesDir, path).absolutePath, target = 2048)
                     ?.also { ThumbCache.put("share-$path-$mode", it, it.byteCount.toLong()) }
@@ -1303,36 +1327,41 @@ private fun ShareSheetBody(gi: GalleryItem, controller: ProbeController) {
 /** 两档（规格 §3.7）。 */
 enum class ShareMode { POSTER, ORIGINAL }
 
-/** 查看器大图：按屏宽 downsample 解码（走同一 ThumbCache 账本；NEF 无 Work 时提示）。 */
+/** 查看器大图：按屏宽 downsample 解码（走同一 ThumbCache 账本；NEF 优先内嵌预览）。 */
 @Composable
 private fun ViewerImage(gi: GalleryItem) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val cfg = LocalConfiguration.current
-    val isRawNoWork = !isJpegName(gi.name) && gi.workRelPath == null
-    if (isRawNoWork) {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text("RAW 不预览", fontSize = 15.sp, color = SageText)
-            Text("成片生成后此处显示 Work", fontSize = 11.sp, color = CreamFaint)
+    val isRaw = gi.name.uppercase().let { it.endsWith(".NEF") || it.endsWith(".NRW") }
+    val src = gi.workRelPath ?: gi.fallbackRelPath ?: gi.relPath
+    val viewerKey = ThumbCache.viewerKey(src)
+    val load by produceState<ThumbLoad>(ThumbLoad.Loading, key1 = viewerKey, key2 = gi.workRev) {
+        val hit = ThumbCache.get<android.graphics.Bitmap>(viewerKey)
+        if (hit != null) {
+            value = ThumbLoad.Ready(hit)
+            return@produceState
         }
-        return
-    }
-    val src = gi.workRelPath ?: gi.relPath
-    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = src, key2 = gi.workRev) {
-        val hit = ThumbCache.get<android.graphics.Bitmap>(src)
-        if (hit != null) { value = hit; return@produceState }
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val target = (cfg.screenWidthDp * context.resources.displayMetrics.density).toInt()
+        // 渐进占位：先出已缓存的 256px 缩略图，避免翻页黑屏；随后用屏宽高清图替换
+        val thumbPlaceholder = ThumbCache.get<android.graphics.Bitmap>(ThumbCache.thumbKey(src))
+        if (thumbPlaceholder != null) {
+            value = ThumbLoad.Ready(thumbPlaceholder)
+        }
+        val target = (cfg.screenWidthDp * context.resources.displayMetrics.density).toInt()
+        val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             ThumbDecode.sampled(java.io.File(context.filesDir, src).absolutePath, target = target)
-                ?.also { ThumbCache.put(src, it, it.byteCount.toLong()) }
+        }
+        value = if (bmp != null) {
+            ThumbCache.put(viewerKey, bmp, bmp.byteCount.toLong())
+            ThumbLoad.Ready(bmp)
+        } else if (thumbPlaceholder != null) {
+            ThumbLoad.Ready(thumbPlaceholder)
+        } else {
+            ThumbLoad.Missing
         }
     }
-    bitmap?.let {
-        Image(
-            bitmap = it.asImageBitmap(),
+    when (val state = load) {
+        is ThumbLoad.Ready -> Image(
+            bitmap = state.bitmap.asImageBitmap(),
             contentDescription = gi.name,
             contentScale = ContentScale.Fit,
             modifier = Modifier
@@ -1340,12 +1369,27 @@ private fun ViewerImage(gi: GalleryItem) {
                 .padding(horizontal = 10.dp, vertical = 4.dp)
                 .clip(RoundedCornerShape(8.dp)),
         )
-    } ?: Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        CircularProgressIndicator(color = InkTeal, trackColor = DividerCream)
+        ThumbLoad.Loading -> Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            CircularProgressIndicator(color = InkTeal, trackColor = DividerCream)
+        }
+        ThumbLoad.Missing -> Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                if (isRaw) "RAW 无内嵌预览" else "图片无法解码",
+                fontSize = 15.sp, color = SageText,
+            )
+            Text(
+                if (isRaw) "这张 NEF 没有相机写入的 JPEG 预览" else "文件可能损坏或格式不支持",
+                fontSize = 11.sp, color = CreamFaint,
+            )
+        }
     }
 }
 

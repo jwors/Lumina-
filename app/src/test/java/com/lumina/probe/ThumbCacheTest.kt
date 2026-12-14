@@ -71,4 +71,52 @@ class ThumbCacheTest {
         assertTrue(ThumbCache.get<String>("x") != null)
         assertFalse(ThumbCache.get<String>("x") == null)
     }
+
+    @Test
+    fun `repeated evictions keep totalBytes accurate without leaking`() {
+        ThumbCache.maxBudgetBytes = 250
+        ThumbCache.put("a", "A", 100)
+        ThumbCache.put("b", "B", 100)
+        ThumbCache.put("c", "C", 100) // evicts a -> totalBytes must be 200, not 300
+        assertEquals(200L, ThumbCache.totalBytes())
+        ThumbCache.put("d", "D", 100) // evicts b -> totalBytes must be 200
+        assertEquals(200L, ThumbCache.totalBytes())
+        assertEquals(2, ThumbCache.sizeEntries())
+        assertEquals("C", ThumbCache.get<String>("c"))
+        assertEquals("D", ThumbCache.get<String>("d"))
+    }
+
+    @Test
+    fun `thumb and viewer keys are isolated and invalidatePath clears all variants`() {
+        ThumbCache.maxBudgetBytes = 10_000
+        val rel = "2026-10-31/DSC_0001.JPG"
+        val other = "2026-10-31/DSC_0002.JPG"
+        ThumbCache.put(ThumbCache.thumbKey(rel), "thumb-256", 100)
+        ThumbCache.put(ThumbCache.viewerKey(rel), "viewer-1080", 400)
+        ThumbCache.put("share-$rel-original", "share-2048", 500)
+        ThumbCache.put(ThumbCache.thumbKey(other), "other-thumb", 100)
+
+        assertEquals("thumb-256", ThumbCache.get<String>(ThumbCache.thumbKey(rel)))
+        assertEquals("viewer-1080", ThumbCache.get<String>(ThumbCache.viewerKey(rel)))
+
+        ThumbCache.invalidatePath(rel)
+        assertNull(ThumbCache.get<String>(ThumbCache.thumbKey(rel)))
+        assertNull(ThumbCache.get<String>(ThumbCache.viewerKey(rel)))
+        assertNull(ThumbCache.get<String>("share-$rel-original"))
+        assertEquals("other-thumb", ThumbCache.get<String>(ThumbCache.thumbKey(other)))
+        assertEquals(100L, ThumbCache.totalBytes())
+    }
+
+    @Test
+    fun `exif orientation transform maps all 8 orientations`() {
+        assertEquals(ThumbDecode.OrientationTransform(0, false), ThumbDecode.orientationTransform(1))
+        assertEquals(ThumbDecode.OrientationTransform(0, true), ThumbDecode.orientationTransform(2))
+        assertEquals(ThumbDecode.OrientationTransform(180, false), ThumbDecode.orientationTransform(3))
+        assertEquals(ThumbDecode.OrientationTransform(180, true), ThumbDecode.orientationTransform(4))
+        assertEquals(ThumbDecode.OrientationTransform(90, true), ThumbDecode.orientationTransform(5))
+        assertEquals(ThumbDecode.OrientationTransform(90, false), ThumbDecode.orientationTransform(6))
+        assertEquals(ThumbDecode.OrientationTransform(270, true), ThumbDecode.orientationTransform(7))
+        assertEquals(ThumbDecode.OrientationTransform(270, false), ThumbDecode.orientationTransform(8))
+        assertEquals(ThumbDecode.OrientationTransform(0, false), ThumbDecode.orientationTransform(0))
+    }
 }

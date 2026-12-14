@@ -12,6 +12,8 @@ import com.lumina.cards.CardEngine
 import com.lumina.cards.CardEntity
 import com.lumina.cards.SkillCard
 import com.lumina.cards.SkillCardException
+import com.lumina.cull.CullCandidate
+import com.lumina.cull.Culling
 import com.lumina.ble.BleCameraHit
 import com.lumina.ingest.IngestCallback
 import com.lumina.ingest.IngestEngine
@@ -19,6 +21,7 @@ import com.lumina.ingest.IngestItem
 import com.lumina.ingest.MtpImportEngine
 import com.lumina.master.AppDatabase
 import com.lumina.master.IngestQueueEntity
+import com.lumina.master.LutLibraryEntity
 import com.lumina.master.MasterStore
 import com.lumina.master.RoomInventoryStore
 import com.lumina.pass.PassExecutor
@@ -44,9 +47,11 @@ import com.lumina.usb.UsbTransportException
 import com.lumina.work.CubeLut
 import com.lumina.work.CubeParser
 import com.lumina.work.FilterCatalog
+import com.lumina.work.FilterCategory
 import com.lumina.work.FilterEntry
 import com.lumina.work.FilterSelection
 import com.lumina.work.ImportedLut
+import com.lumina.work.LutLibrary
 import com.lumina.work.LutPresets
 import com.lumina.work.WorkFiles
 import java.io.File
@@ -76,6 +81,7 @@ class ProbeController(
      *  ingest/Pass 排在同一个队列里（不能让 Dispatchers.IO 另开一路并发碰 masterStore）。 */
     private val ioDispatcher = io.asCoroutineDispatcher()
     private var session: PtpSession? = null
+    private var culling = false
 
     /** M5 遥控：独立线程，蓝牙/Wi-Fi 连接可能阻塞数十秒，不能占着 USB 的 io。 */
     private val remoteIo = Executors.newSingleThreadExecutor()
@@ -1150,6 +1156,57 @@ class ProbeController(
 
     // ── M3-07 滤镜台 ────────────────────────────────────────────────────────
 
+    /** 导入 .cube：先解析校验再落盘，成功后写 lut_library 并返回可直接选中的条目。 */
+    suspend fun importLut(displayName: String, bytes: ByteArray): LutImportOutcome =
+        withContext(ioDispatcher) {
+            when (val result = LutLibrary.import(appContext.filesDir, displayName, bytes)) {
+                is LutLibrary.ImportResult.Invalid -> {
+                    logEvents(listOf("filter: lut import fail ${result.reason}"))
+                    LutImportOutcome.Failed(result.reason)
+                }
+                is LutLibrary.ImportResult.Ok -> {
+                    val s = result.stored
+                    val id = runCatching {
+                        db.lutLibraryDao().upsert(
+                            LutLibraryEntity(
+                                name = s.name,
+                                relPath = s.relPath,
+                                sizeBytes = s.sizeBytes,
+                                lattice = s.lattice,
+                                importedAtMs = System.currentTimeMillis(),
+                            ),
+                        )
+                    }.getOrElse { e ->
+                        LutLibrary.delete(appContext.filesDir, s.relPath)
+                        logEvents(listOf("filter: lut db write fail ${e.javaClass.simpleName}"))
+                        return@withContext LutImportOutcome.Failed("写入 LUT 库失败")
+                    }
+                    LutImportOutcome.Ok(
+                        FilterEntry(
+                            id = "local:$id",
+                            name = s.name,
+                            category = FilterCategory.IMPORTED,
+                            lutRelPath = s.relPath,
+                        ),
+                    )
+                }
+            }
+        }
+
+    /** 删除用户 LUT：文件与 DB 行一起清；内置条目拒绝。 */
+    suspend fun deleteLut(entry: FilterEntry): Boolean = withContext(ioDispatcher) {
+        if (entry.isBuiltin) return@withContext false
+        val rel = entry.lutRelPath ?: return@withContext false
+        val fileGone = LutLibrary.delete(appContext.filesDir, rel)
+        val rowGone = runCatching { db.lutLibraryDao().deleteByPath(rel) > 0 }
+            .getOrElse { e ->
+                logEvents(listOf("filter: lut delete db fail ${e.javaClass.simpleName}"))
+                false
+            }
+        logEvents(listOf("filter: lut delete $rel file=$fileGone row=$rowGone"))
+        fileGone || rowGone
+    }
+
     /** 滤镜台目录：内置 12 支 + 用户导入 .cube（库读失败只少一段，不让整屏空掉）。 */
     suspend fun filterCatalog(): List<FilterEntry> = withContext(ioDispatcher) {
         val rows = runCatching {
@@ -1187,12 +1244,18 @@ class ProbeController(
         FilterCatalog.builtins().getOrNull(LutPresets.indexOf(preset))
     }
 
-    /** 滤镜台保存：所选滤镜 + 强度渲染成 Work，覆盖这张的 `_w.jpg`；返回 Work 相对路径。
+    /** 滤镜台保存：支持仅智能增强、仅 LUT、或智能增强 + LUT 串联渲染成 Work，覆盖这张的 `_w.jpg`；返回 Work 相对路径。
      *  定位用 [masterRelPath]（不是文件名）——同名不同日期各有一张时，名字会命中错的那张。
      *  覆盖是既有语义（一张 Master 一支滤镜成片，见 WorkFiles 注释）。 */
-    suspend fun saveFilterWork(masterRelPath: String, selection: FilterSelection): String? =
+    suspend fun saveFilterWork(
+        masterRelPath: String,
+        selection: FilterSelection?,
+        enhance: com.lumina.work.EnhanceParams? = null,
+        enhanceStrength: Float = 1f,
+    ): String? =
         withContext(ioDispatcher) {
-            val entry = selection.entry
+            val useEnhance = enhance != null && !enhance.isIdentity && enhanceStrength > 0.001f
+            if (selection == null && !useEnhance) return@withContext null
             val row = masterStore.snapshot().firstOrNull { it.relPath == masterRelPath } ?: run {
                 logEvents(listOf("filter: save fail, master not found $masterRelPath"))
                 return@withContext null
@@ -1202,26 +1265,36 @@ class ProbeController(
                 logEvents(listOf("filter: save fail, file missing ${row.relPath}"))
                 return@withContext null
             }
-            val lut = filterLut(entry) ?: return@withContext null
+            val lut = selection?.let { filterLut(it.entry) ?: return@withContext null }
             val bytes = com.lumina.work.WorkRendererGpu(appContext, log = { l ->
                 logEvents(listOf(l))
                 android.util.Log.i("Lumina.UI", l)
-            }).bytes(src, lut, selection.strength) ?: run {
-                logEvents(listOf("filter: render null ${entry.id} @${selection.percent}%"))
+            }).bytes(
+                src = src,
+                lut = lut,
+                strength = selection?.strength ?: com.lumina.work.Lut3DFilter.STRENGTH_FULL,
+                enhance = if (useEnhance) enhance else null,
+                enhanceStrength = enhanceStrength,
+            ) ?: run {
+                logEvents(listOf("filter: render null enhance=$useEnhance lut=${selection?.entry?.id}"))
                 return@withContext null
             }
             val rel = WorkFiles.lutRelPath(row.dateKey, name)
             val out = File(appContext.filesDir, rel)
             out.parentFile?.mkdirs()
             out.writeBytes(bytes)
-            // 同名 Work 内容已变：缓存账要跟着失效，否则查看器还显示上一版
-            ThumbCache.remove(rel)
+            // 同名 Work 内容已变：网格/查看器/分享缓存一并失效，否则查看器还显示上一版
+            ThumbCache.invalidatePath(rel)
             lastGalleryItems = buildGalleryItems()
             // 只翻图库一列（别走 emit：保留式合并会把其它页的字段冲掉）
             val next = lastEmitted.get().copy(galleryItems = lastGalleryItems)
             lastEmitted.set(next)
             mainThread.post { onState(next) }
-            logEvents(listOf("filter: work saved $rel (${entry.id} @${selection.percent}%)"))
+            val tag = buildList {
+                if (useEnhance) add("enhance@${(enhanceStrength * 100).toInt()}%")
+                if (selection != null) add("${selection.entry.id}@${selection.percent}%")
+            }.joinToString("+")
+            logEvents(listOf("filter: work saved $rel ($tag)"))
             rel
         }
 
@@ -1271,6 +1344,86 @@ class ProbeController(
             logEvents(listOf("sel: clear (was ${passSelection.size})"))
             passSelection.clear(); emitSelection()
         }
+    }
+
+    /** 本地智能选片：清晰度 + dHash 相似组，每组保留最清晰一张；只改勾选，不删文件。 */
+    fun smartSelect(selectedOnly: Boolean) {
+        io.execute {
+            if (culling) return@execute
+            val pool = lastGalleryItems.filter { isCullable(it.name) }
+                .filter { !selectedOnly || it.name in passSelection }
+            if (pool.isEmpty()) {
+                emitSelectionStatus("智能选片：没有可分析的 JPEG/NEF")
+                return@execute
+            }
+            culling = true
+            emitSelectionStatus("智能选片：分析 ${pool.size} 张…")
+            try {
+                val candidates = ArrayList<CullCandidate>(pool.size)
+                for (gi in pool) {
+                    val src = gi.workRelPath ?: gi.fallbackRelPath ?: gi.relPath
+                    val bmp = runCatching {
+                        ThumbDecode.sampled(File(appContext.filesDir, src).absolutePath, 192)
+                    }.getOrNull() ?: continue
+                    val gray = grayscale(bmp)
+                    candidates += CullCandidate(gi.relPath, gray, bmp.width, bmp.height)
+                    bmp.recycle()
+                }
+                if (candidates.isEmpty()) {
+                    emitSelectionStatus("智能选片：这些文件都解不出预览")
+                    return@execute
+                }
+                // blurThreshold=0.0：v1 只做相似组去重，不凭绝对分数丢单张；真机样片后再调阈值。
+                val result = runCatching {
+                    Culling.select(candidates, similarityThreshold = 8, blurThreshold = 0.0)
+                }.getOrElse { e ->
+                    emitSelectionStatus("智能选片失败：${e.message ?: "算法异常"}")
+                    return@execute
+                }
+                val chosenRel = result.selectedIds
+                val chosen = pool.filter { it.relPath in chosenRel }.map { it.name }.toSet()
+                passSelection.clear()
+                passSelection.addAll(chosen)
+                emitSelectionStatus(
+                    "智能选片：${candidates.size} 张 → ${chosen.size} 张（${result.groups.size} 组）",
+                )
+                logEvents(listOf("cull: ${candidates.size}->${chosen.size}, groups=${result.groups.size}"))
+            } finally {
+                culling = false
+            }
+        }
+    }
+
+    private fun isCullable(name: String): Boolean {
+        val up = name.uppercase()
+        return up.endsWith(".JPG") || up.endsWith(".JPEG") ||
+            up.endsWith(".NEF") || up.endsWith(".NRW")
+    }
+
+    private fun grayscale(bitmap: Bitmap): IntArray {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val gray = IntArray(pixels.size)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            gray[i] = (r * 299 + g * 587 + b * 114) / 1000
+        }
+        return gray
+    }
+
+    private fun emitSelectionStatus(status: String) {
+        lastGalleryStatus = status
+        val next = lastEmitted.get().copy(
+            passSelectedNames = passSelection.toSet(),
+            galleryStatus = status,
+        )
+        lastEmitted.set(next)
+        mainThread.post { onState(next) }
     }
 
     fun runCardPass(cardId: String) = startCardRun(cardId, selectedOnly = false)
@@ -1788,13 +1941,13 @@ class ProbeController(
             // 缩略图缓存：网格键 = Work 优先 / 回退 Master；查看器共用同一本账
             for (row in removedRows) {
                 val item = lastGalleryItems.firstOrNull { it.relPath == row.relPath }
-                ThumbCache.remove(row.relPath)
-                item?.fallbackRelPath?.let { ThumbCache.remove(it) }
-                item?.workRelPath?.let { ThumbCache.remove(it) }
+                ThumbCache.invalidatePath(row.relPath)
+                item?.fallbackRelPath?.let { ThumbCache.invalidatePath(it) }
+                item?.workRelPath?.let { ThumbCache.invalidatePath(it) }
             }
             // Work 成片：真删掉的每个成片都同步清缓存（_g 与 _w 两份都可能被缓存过）
             val work = WorkFiles.deleteDerived(appContext.filesDir, plan.workNames) { file ->
-                ThumbCache.remove(file.relativeTo(appContext.filesDir).invariantSeparatorsPath)
+                ThumbCache.invalidatePath(file.relativeTo(appContext.filesDir).invariantSeparatorsPath)
             }
             // 名称键控派生数据：仅在无同名 Master 残留时删
             for (name in plan.purgeNames) {
@@ -3289,6 +3442,12 @@ data class IngestProgress(
     /** 文件名 → 状态文本（✓ / 跳过 / ✗ 原因 / 复制中… / 待复制） */
     val statuses: Map<String, String>,
 )
+
+/** 滤镜台导入结果：成功带回可立刻选中的条目，失败带人话原因。 */
+sealed interface LutImportOutcome {
+    data class Ok(val entry: FilterEntry) : LutImportOutcome
+    data class Failed(val reason: String) : LutImportOutcome
+}
 
 /** 图库条目。 */
 data class GalleryItem(

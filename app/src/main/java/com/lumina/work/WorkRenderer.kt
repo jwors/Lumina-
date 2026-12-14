@@ -1,7 +1,6 @@
 package com.lumina.work
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -65,29 +64,31 @@ class WorkRenderer(
             }
         }
 
-        private fun decode(srcFile: File): Bitmap? {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(srcFile.absolutePath, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-            var sample = 1
-            while (bounds.outWidth / (sample * 2) >= 2048 && bounds.outHeight / (sample * 2) >= 2048) sample *= 2
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            return BitmapFactory.decodeFile(srcFile.absolutePath, opts)
-        }
+        private fun decode(srcFile: File): Bitmap? =
+            com.lumina.probe.ThumbDecode.sampled(srcFile.absolutePath, target = 2048)
     }
 }
 
-/** 位图轻锐化（3x3 卷积，跨通道合一）。 */
+/** 位图轻锐化（3x3 4-邻域反锐化卷积，保留 1px 边缘像素）。 */
 private fun Bitmap.sharpen(strength: Float) {
     val w = width
     val h = height
+    if (w < 3 || h < 3) return
     val px = IntArray(w * h)
     getPixels(px, 0, w, 0, 0, w, h)
-    val out = IntArray(w * h)
-    val c = 4 + 4 * strength
+    val out = sharpenPixels(px, w, h, strength)
+    setPixels(out, 0, w, 0, 0, w, h)
+}
+
+/** 纯 JVM 像素锐化核：`(1 + 4s) * center - s * (L + R + U + D)`，纯色区严格保值。 */
+internal fun sharpenPixels(px: IntArray, w: Int, h: Int, strength: Float): IntArray {
+    val out = px.copyOf()
+    if (w < 3 || h < 3 || strength <= 0f) return out
+    val c = 1f + 4f * strength
     for (y in 1 until h - 1) {
+        val row = y * w
         for (x in 1 until w - 1) {
-            val i = y * w + x
+            val i = row + x
             val srcPixel = px[i]
             var rgb = 0
             for (ch in 0..2) {
@@ -96,11 +97,11 @@ private fun Bitmap.sharpen(strength: Float) {
                 val around =
                     ((px[i - 1] shr shift) and 0xFF) + ((px[i + 1] shr shift) and 0xFF) +
                         ((px[i - w] shr shift) and 0xFF) + ((px[i + w] shr shift) and 0xFF)
-                val v = (center * c + 128 * 4 * strength / 4 - around * strength).toInt().coerceIn(0, 255)
+                val v = (center * c - around * strength).toInt().coerceIn(0, 255)
                 rgb = rgb or (v shl shift)
             }
             out[i] = (srcPixel and 0xFF000000.toInt()) or rgb
         }
     }
-    setPixels(out, 0, w, 0, 0, w, h)
+    return out
 }

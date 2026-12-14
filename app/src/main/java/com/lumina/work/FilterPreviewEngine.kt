@@ -47,13 +47,23 @@ class FilterPreviewEngine(
         bmp
     }
 
-    /** 按强度渲染一帧；null = 渲染失败（调用方保留上一帧）。 */
-    suspend fun render(lut: CubeLut, strength: Float): Bitmap? = withContext(dispatcher) {
+    /** 按强度渲染一帧（支持仅增强、仅 LUT 或 增强 + LUT 串联）；null = 渲染失败。 */
+    suspend fun render(
+        lut: CubeLut?,
+        strength: Float,
+        enhance: EnhanceParams? = null,
+        enhanceStrength: Float = 1f,
+    ): Bitmap? = withContext(dispatcher) {
         val s = src ?: return@withContext null
+        val useEnhance = enhance != null && !enhance.isIdentity && enhanceStrength > 0.001f
+        if (!useEnhance && lut == null) return@withContext s
 
         fun once(): Bitmap {
             val g = gpu ?: GPUImage(context).apply { setImage(s) }.also { gpu = it }
-            val group = GPUImageFilterGroup().apply { addFilter(Lut3DFilter(lut, strength)) }
+            val group = GPUImageFilterGroup().apply {
+                if (useEnhance) addFilter(AutoEnhanceFilter(enhance!!, enhanceStrength))
+                if (lut != null) addFilter(Lut3DFilter(lut, strength))
+            }
             g.setFilter(group)
             return g.bitmapWithFilterApplied
         }
