@@ -1244,7 +1244,14 @@ class ProbeController(
         FilterCatalog.builtins().getOrNull(LutPresets.indexOf(preset))
     }
 
-    /** 滤镜台保存：支持仅智能增强、仅 LUT、或智能增强 + LUT 串联渲染成 Work，覆盖这张的 `_w.jpg`；返回 Work 相对路径。
+    /** 滤镜台最近一次保存的配方（供图库多选底栏一键「套用配方」批量渲染）。 */
+    @Volatile
+    private var lastStudioRecipe: com.lumina.work.StudioRecipe? = null
+
+    @Volatile
+    private var batchApplying = false
+
+    /** 滤镜台保存：支持仅智能增强、手动调色、LUT 或任意组合渲染成 Work，覆盖这张的 `_w.jpg`；返回 Work 相对路径。
      *  定位用 [masterRelPath]（不是文件名）——同名不同日期各有一张时，名字会命中错的那张。
      *  覆盖是既有语义（一张 Master 一支滤镜成片，见 WorkFiles 注释）。 */
     suspend fun saveFilterWork(
@@ -1252,10 +1259,12 @@ class ProbeController(
         selection: FilterSelection?,
         enhance: com.lumina.work.EnhanceParams? = null,
         enhanceStrength: Float = 1f,
+        tone: com.lumina.work.ToneAdjustments = com.lumina.work.ToneAdjustments.IDENTITY,
     ): String? =
         withContext(ioDispatcher) {
+            val clampedTone = tone.clamped()
             val useEnhance = enhance != null && !enhance.isIdentity && enhanceStrength > 0.001f
-            if (selection == null && !useEnhance) return@withContext null
+            if (selection == null && !useEnhance && clampedTone.isIdentity) return@withContext null
             val row = masterStore.snapshot().firstOrNull { it.relPath == masterRelPath } ?: run {
                 logEvents(listOf("filter: save fail, master not found $masterRelPath"))
                 return@withContext null
@@ -1275,8 +1284,9 @@ class ProbeController(
                 strength = selection?.strength ?: com.lumina.work.Lut3DFilter.STRENGTH_FULL,
                 enhance = if (useEnhance) enhance else null,
                 enhanceStrength = enhanceStrength,
+                tone = clampedTone,
             ) ?: run {
-                logEvents(listOf("filter: render null enhance=$useEnhance lut=${selection?.entry?.id}"))
+                logEvents(listOf("filter: render null enhance=$useEnhance tone=${!clampedTone.isIdentity} lut=${selection?.entry?.id}"))
                 return@withContext null
             }
             val rel = WorkFiles.lutRelPath(row.dateKey, name)
@@ -1285,18 +1295,126 @@ class ProbeController(
             out.writeBytes(bytes)
             // 同名 Work 内容已变：网格/查看器/分享缓存一并失效，否则查看器还显示上一版
             ThumbCache.invalidatePath(rel)
+            val recipe = com.lumina.work.StudioRecipe(
+                selection = selection,
+                enhanceEnabled = useEnhance,
+                enhanceStrength = enhanceStrength,
+                tone = clampedTone,
+            )
+            lastStudioRecipe = recipe
             lastGalleryItems = buildGalleryItems()
-            // 只翻图库一列（别走 emit：保留式合并会把其它页的字段冲掉）
-            val next = lastEmitted.get().copy(galleryItems = lastGalleryItems)
+            // 只翻图库一列 + 配方摘要（别走 emit：保留式合并会把其它页的字段冲掉）
+            val next = lastEmitted.get().copy(
+                galleryItems = lastGalleryItems,
+                lastStudioRecipeSummary = recipe.summary(),
+            )
             lastEmitted.set(next)
             mainThread.post { onState(next) }
-            val tag = buildList {
-                if (useEnhance) add("enhance@${(enhanceStrength * 100).toInt()}%")
-                if (selection != null) add("${selection.entry.id}@${selection.percent}%")
-            }.joinToString("+")
-            logEvents(listOf("filter: work saved $rel ($tag)"))
+            logEvents(listOf("filter: work saved $rel (${recipe.summary()})"))
             rel
         }
+
+    /** 批量应用滤镜台配方到多张照片（每张若开启智能增强会独立分析自身直方图）。返回 (成功数, 跳过数)。 */
+    suspend fun batchApplyStudioRecipe(
+        targetRelPaths: List<String>,
+        recipe: com.lumina.work.StudioRecipe,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): Pair<Int, Int> = withContext(ioDispatcher) {
+        if (recipe.isEmpty || targetRelPaths.isEmpty()) return@withContext 0 to 0
+        val lut = recipe.selection?.let { filterLut(it.entry) ?: return@withContext 0 to targetRelPaths.size }
+        val rowsByPath = masterStore.snapshot().associateBy { it.relPath }
+        val renderer = com.lumina.work.WorkRendererGpu(appContext, log = { l ->
+            android.util.Log.i("Lumina.UI", l)
+        })
+        var ok = 0
+        var skipped = 0
+        val total = targetRelPaths.size
+        targetRelPaths.forEachIndexed { idx, relPath ->
+            onProgress(idx + 1, total)
+            val row = rowsByPath[relPath]
+            val src = row?.let { fileOfRowOrMaster(it.relPath) }
+            if (row == null || src == null) {
+                skipped++
+                return@forEachIndexed
+            }
+            val perPhotoEnhance = if (recipe.enhanceEnabled) {
+                val sample = runCatching { ThumbDecode.sampled(src.absolutePath, target = 256) }.getOrNull()
+                if (sample != null) {
+                    val analyzed = com.lumina.work.AutoEnhanceFilter.analyzeBitmap(sample)
+                    sample.recycle()
+                    analyzed
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            val bytes = renderer.bytes(
+                src = src,
+                lut = lut,
+                strength = recipe.selection?.strength ?: com.lumina.work.Lut3DFilter.STRENGTH_FULL,
+                enhance = perPhotoEnhance,
+                enhanceStrength = recipe.enhanceStrength,
+                tone = recipe.tone,
+            )
+            if (bytes != null) {
+                val rel = WorkFiles.lutRelPath(row.dateKey, row.origFileName)
+                val out = File(appContext.filesDir, rel)
+                out.parentFile?.mkdirs()
+                out.writeBytes(bytes)
+                ThumbCache.invalidatePath(rel)
+                ok++
+            } else {
+                skipped++
+            }
+        }
+        lastStudioRecipe = recipe
+        lastGalleryItems = buildGalleryItems()
+        val summary = if (skipped > 0) "批量完成：$ok 张成功 · $skipped 张跳过" else "批量完成：$ok 张已保存"
+        lastGalleryStatus = summary
+        val next = lastEmitted.get().copy(
+            galleryItems = lastGalleryItems,
+            galleryStatus = summary,
+            lastStudioRecipeSummary = recipe.summary(),
+        )
+        lastEmitted.set(next)
+        mainThread.post { onState(next) }
+        logEvents(listOf("filter: batch ok=$ok skipped=$skipped (${recipe.summary()})"))
+        ok to skipped
+    }
+
+    /** 图库多选底栏：把滤镜台最近保存的配方一键应用到当前勾选的全部照片。 */
+    fun applyLastStudioRecipeToSelected() {
+        val recipe = lastStudioRecipe ?: return
+        if (batchApplying) return
+        val targets = lastGalleryItems
+            .filter { it.name in passSelection && isCullable(it.name) }
+            .map { it.relPath }
+        if (targets.isEmpty()) {
+            emitSelectionStatus("批量套用：没有可渲染的已选照片")
+            return
+        }
+        io.execute {
+            if (batchApplying) return@execute
+            batchApplying = true
+            try {
+                emitSelectionStatus("套用配方：0 / ${targets.size}…")
+                kotlinx.coroutines.runBlocking {
+                    batchApplyStudioRecipe(targets, recipe) { done, total ->
+                        emitSelectionStatus("套用配方：$done / $total…")
+                    }
+                }
+            } finally {
+                batchApplying = false
+            }
+        }
+    }
+
+    /** 当前图库多选里可参与批量滤镜渲染的相对路径列表。 */
+    fun selectedGalleryRelPaths(): List<String> =
+        lastGalleryItems
+            .filter { it.name in passSelection && isCullable(it.name) }
+            .map { it.relPath }
 
     /** 打开应用时的网络监听：回网 + 队列非空 → 补跑横幅 */
     fun watchNetwork() {
@@ -3289,6 +3407,8 @@ data class ProbeUiState(
     val imagegen: ImageGenUi? = null,
     /** M5 遥控（ADR-0006）：null = 未进入遥控页 */
     val remote: RemoteUi? = null,
+    /** 滤镜台最近保存配方摘要（供图库多选底栏「套用配方」展示） */
+    val lastStudioRecipeSummary: String? = null,
 )
 
 /** 遥控页阶段 */

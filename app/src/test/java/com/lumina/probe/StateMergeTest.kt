@@ -22,6 +22,7 @@ class StateMergeTest {
         ),
         passSelectedNames = setOf("A.JPG"),
         remote = RemoteUi(stage = RemoteStage.READY, status = "已连接"),
+        lastStudioRecipeSummary = "智能增强 85% + 调色(曝光+0.3)",
     )
 
     @Test
@@ -36,6 +37,7 @@ class StateMergeTest {
         assertEquals(base.cardRun, merged.cardRun)
         assertEquals(base.passSelectedNames, merged.passSelectedNames)
         assertEquals(base.remote, merged.remote)
+        assertEquals(base.lastStudioRecipeSummary, merged.lastStudioRecipeSummary)
     }
 
     @Test

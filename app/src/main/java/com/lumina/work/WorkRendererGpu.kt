@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import java.io.File
 import jp.co.cyberagent.android.gpuimage.GPUImage
 import jp.co.cyberagent.android.gpuimage.filter.GPUImageFilterGroup
+import jp.co.cyberagent.android.gpuimage.filter.GPUImageSharpenFilter
 
 /**
  * M3-03：Work 渲染 GL 路线（.cube LUT 真渲染）。
@@ -25,9 +26,15 @@ class WorkRendererGpu(
         strength: Float = Lut3DFilter.STRENGTH_FULL,
         enhance: EnhanceParams? = null,
         enhanceStrength: Float = 1f,
+        tone: ToneAdjustments = ToneAdjustments.IDENTITY,
     ): ByteArray? = runCatching {
+        val clampedTone = tone.clamped()
         val useEnhance = enhance != null && !enhance.isIdentity && enhanceStrength > 0.001f
-        if (!useEnhance && lut == null) return@runCatching null.also { log("work[gl]: nothing to apply") }
+        val useToneColor = clampedTone.hasColorAdjust
+        val useSharpen = clampedTone.hasSharpen
+        if (!useEnhance && !useToneColor && lut == null && !useSharpen) {
+            return@runCatching null.also { log("work[gl]: nothing to apply") }
+        }
         val t0 = android.os.SystemClock.elapsedRealtime()
         val decoded = com.lumina.probe.ThumbDecode.sampled(src.absolutePath, target = MAX_SIDE)
             ?: return@runCatching null.also { log("work[gl]: decode fail") }
@@ -36,13 +43,15 @@ class WorkRendererGpu(
         gpuImage.setImage(bitmap)
         val group = GPUImageFilterGroup()
         if (useEnhance) group.addFilter(AutoEnhanceFilter(enhance!!, enhanceStrength))
+        if (useToneColor) group.addFilter(ToneAdjustFilter(clampedTone))
         if (lut != null) group.addFilter(Lut3DFilter(lut, strength))
+        if (useSharpen) group.addFilter(GPUImageSharpenFilter(clampedTone.sharpen * 1.6f))
         gpuImage.setFilter(group)
         val out = gpuImage.bitmapWithFilterApplied
         val bos = java.io.ByteArrayOutputStream()
         val ok = out.compress(Bitmap.CompressFormat.JPEG, 88, bos)
         val ms = android.os.SystemClock.elapsedRealtime() - t0
-        log("work[gl]: ok=$ok enhance=$useEnhance lut=${lut != null} in=${decoded.width}x${decoded.height} render=${bitmap.width}x${bitmap.height} out=${bos.size()}B elapsed=${ms}ms")
+        log("work[gl]: ok=$ok enhance=$useEnhance tone=${!clampedTone.isIdentity} lut=${lut != null} in=${decoded.width}x${decoded.height} render=${bitmap.width}x${bitmap.height} out=${bos.size()}B elapsed=${ms}ms")
         bos.toByteArray()
     }.getOrElse { e ->
         log("work[gl]: FAILED ${e.javaClass.simpleName}: ${e.message}")

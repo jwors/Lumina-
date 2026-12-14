@@ -6,6 +6,7 @@ import java.io.File
 import java.util.concurrent.Executors
 import jp.co.cyberagent.android.gpuimage.GPUImage
 import jp.co.cyberagent.android.gpuimage.filter.GPUImageFilterGroup
+import jp.co.cyberagent.android.gpuimage.filter.GPUImageSharpenFilter
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 
@@ -47,22 +48,28 @@ class FilterPreviewEngine(
         bmp
     }
 
-    /** 按强度渲染一帧（支持仅增强、仅 LUT 或 增强 + LUT 串联）；null = 渲染失败。 */
+    /** 按强度渲染一帧（支持仅增强、手动调色、LUT 或任意叠加）；null = 渲染失败。 */
     suspend fun render(
         lut: CubeLut?,
         strength: Float,
         enhance: EnhanceParams? = null,
         enhanceStrength: Float = 1f,
+        tone: ToneAdjustments = ToneAdjustments.IDENTITY,
     ): Bitmap? = withContext(dispatcher) {
         val s = src ?: return@withContext null
+        val clampedTone = tone.clamped()
         val useEnhance = enhance != null && !enhance.isIdentity && enhanceStrength > 0.001f
-        if (!useEnhance && lut == null) return@withContext s
+        val useToneColor = clampedTone.hasColorAdjust
+        val useSharpen = clampedTone.hasSharpen
+        if (!useEnhance && !useToneColor && lut == null && !useSharpen) return@withContext s
 
         fun once(): Bitmap {
             val g = gpu ?: GPUImage(context).apply { setImage(s) }.also { gpu = it }
             val group = GPUImageFilterGroup().apply {
                 if (useEnhance) addFilter(AutoEnhanceFilter(enhance!!, enhanceStrength))
+                if (useToneColor) addFilter(ToneAdjustFilter(clampedTone))
                 if (lut != null) addFilter(Lut3DFilter(lut, strength))
+                if (useSharpen) addFilter(GPUImageSharpenFilter(clampedTone.sharpen * 1.6f))
             }
             g.setFilter(group)
             return g.bitmapWithFilterApplied

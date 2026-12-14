@@ -66,6 +66,9 @@ import com.lumina.work.FilterCategory
 import com.lumina.work.FilterEntry
 import com.lumina.work.FilterPreviewEngine
 import com.lumina.work.FilterSelection
+import com.lumina.work.StudioRecipe
+import com.lumina.work.ToneAdjustments
+import com.lumina.work.ToneParam
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -107,6 +110,9 @@ internal fun FilterStudioOverlay(
     var enhanceParams by remember { mutableStateOf<EnhanceParams?>(null) }
     var enhanceEnabled by remember { mutableStateOf(false) }
     var enhanceStrength by remember { mutableStateOf(0.85f) }
+    var tone by remember { mutableStateOf(ToneAdjustments.IDENTITY) }
+    var toneMode by remember { mutableStateOf(false) }
+    var activeToneParam by remember { mutableStateOf(ToneParam.EXPOSURE) }
     var peekingOriginal by remember { mutableStateOf(false) }
     var source by remember { mutableStateOf<Bitmap?>(null) }
     var preview by remember { mutableStateOf<Bitmap?>(null) }
@@ -117,7 +123,16 @@ internal fun FilterStudioOverlay(
     val lutCache = remember { mutableMapOf<String, CubeLut>() }
     val srcFile = remember(gi.relPath) { File(context.filesDir, gi.relPath) }
     var importing by remember { mutableStateOf(false) }
-    val canSave = (selection != null || (enhanceEnabled && enhanceParams != null)) && !saving && !loading && source != null
+    val hasAnyEdit = selection != null || (enhanceEnabled && enhanceParams != null) || !tone.isIdentity
+    val canSave = hasAnyEdit && !saving && !loading && source != null
+    val selectedTargets = remember(gi.relPath) { controller.selectedGalleryRelPaths() }
+    val batchTargets = remember(selectedTargets, gi.relPath) {
+        if (selectedTargets.size > 1) {
+            if (gi.relPath in selectedTargets) selectedTargets else selectedTargets + gi.relPath
+        } else {
+            emptyList()
+        }
+    }
 
     val lutPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null && !importing) {
@@ -180,11 +195,11 @@ internal fun FilterStudioOverlay(
         }
     }
 
-    // 换滤镜 / 开关增强 / 拖强度：重渲染主画布（LaunchedEffect 随参数变化取消，拖动时只跑最后一帧）
-    LaunchedEffect(selection, enhanceEnabled, enhanceStrength, enhanceParams) {
+    // 换滤镜 / 开关增强 / 手动调色 / 拖强度：重渲染主画布（LaunchedEffect 随参数变化取消，拖动时只跑最后一帧）
+    LaunchedEffect(selection, enhanceEnabled, enhanceStrength, enhanceParams, tone) {
         val sel = selection
         val activeEnhance = if (enhanceEnabled) enhanceParams else null
-        if (sel == null && activeEnhance == null) {
+        if (sel == null && activeEnhance == null && tone.isIdentity) {
             preview = source
             return@LaunchedEffect
         }
@@ -204,6 +219,7 @@ internal fun FilterStudioOverlay(
             strength = sel?.strength ?: 1f,
             enhance = activeEnhance,
             enhanceStrength = enhanceStrength,
+            tone = tone,
         )
         if (out != null) preview = out
     }
@@ -229,10 +245,17 @@ internal fun FilterStudioOverlay(
         }
     }
 
+    fun currentRecipe(): StudioRecipe = StudioRecipe(
+        selection = selection,
+        enhanceEnabled = enhanceEnabled && enhanceParams != null,
+        enhanceStrength = enhanceStrength,
+        tone = tone.clamped(),
+    )
+
     fun save() {
         val sel = selection
         val activeEnhance = if (enhanceEnabled) enhanceParams else null
-        if (sel == null && activeEnhance == null) return
+        if (sel == null && activeEnhance == null && tone.isIdentity) return
         // 源图解不出来（NEF / 坏档）时不放行保存——渲染必然失败，别让用户等一圈
         if (saving || loading || source == null) return
         saving = true
@@ -243,16 +266,31 @@ internal fun FilterStudioOverlay(
                 selection = sel,
                 enhance = activeEnhance,
                 enhanceStrength = enhanceStrength,
+                tone = tone,
             )
             saving = false
             message = if (rel != null) {
-                val label = buildList {
-                    if (activeEnhance != null) add("智能增强 ${(enhanceStrength * 100).toInt()}%")
-                    if (sel != null) add("${sel.entry.name} ${sel.percent}%")
-                }.joinToString(" + ")
-                "已保存：$label"
+                "已保存：${currentRecipe().summary()}"
             } else {
                 "保存失败，详见日志"
+            }
+        }
+    }
+
+    fun batchApply() {
+        val recipe = currentRecipe()
+        if (recipe.isEmpty || batchTargets.isEmpty() || saving || loading || source == null) return
+        saving = true
+        message = "批量应用中 0 / ${batchTargets.size}…"
+        scope.launch {
+            val (ok, skipped) = controller.batchApplyStudioRecipe(batchTargets, recipe) { done, total ->
+                message = "批量应用中 $done / $total…"
+            }
+            saving = false
+            message = if (skipped > 0) {
+                "批量完成：$ok 张成功 · $skipped 张跳过"
+            } else {
+                "批量完成：$ok 张已保存"
             }
         }
     }
@@ -283,8 +321,22 @@ internal fun FilterStudioOverlay(
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (batchTargets.isNotEmpty()) {
+                    Text(
+                        "批量(${batchTargets.size})",
+                        fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                        color = if (!canSave) CreamFaint else InkTeal,
+                        modifier = Modifier
+                            .luminaClickable(
+                                enabled = canSave,
+                                pressScale = 0.94f,
+                                haptic = LuminaHaptic.Tap,
+                            ) { batchApply() }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                    )
+                }
                 Text(
-                    if (saving) "保存中…" else "保存",
+                    if (saving) "处理中…" else "保存",
                     fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold,
                     color = if (!canSave) CreamFaint else Accent,
                     modifier = Modifier
@@ -301,10 +353,10 @@ internal fun FilterStudioOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .pointerInput(selection, enhanceEnabled) {
+                    .pointerInput(hasAnyEdit) {
                         detectTapGestures(
                             onPress = {
-                                if (selection != null || enhanceEnabled) {
+                                if (hasAnyEdit) {
                                     peekingOriginal = true
                                     tryAwaitRelease()
                                     peekingOriginal = false
@@ -369,61 +421,124 @@ internal fun FilterStudioOverlay(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // ⊘ 清除：回到原图（同时关闭滤镜与智能增强）
+                    // ⊘ 清除：回到原图（同时关闭滤镜、智能增强与手动调色）
                     CategoryChip(
                         label = "⊘",
-                        active = selection == null && !enhanceEnabled,
+                        active = !hasAnyEdit,
                         onClick = {
                             selection = null
                             enhanceEnabled = false
+                            tone = ToneAdjustments.IDENTITY
                             if (message.startsWith("智能增强")) message = ""
                         },
                     )
-                    // ✦ 一键本地智能增强（可单独用，也可叠在任意 LUT 之前）
+                    // ✦ 一键本地智能增强（可单独用，也可叠在任意调色/LUT 之前）
                     CategoryChip(
                         label = "✦ 增强",
                         active = enhanceEnabled,
                         onClick = { toggleAutoEnhance() },
                     )
+                    // 调色 / 滤镜模式切换
                     CategoryChip(
-                        label = FilterCatalog.ALL_LABEL,
-                        active = category == null,
-                        onClick = { category = null },
+                        label = if (tone.isIdentity) "调色" else "调色·",
+                        active = toneMode,
+                        onClick = { toneMode = !toneMode },
                     )
-                    FilterCategory.entries.forEach { cat ->
-                        if (FilterCatalog.inCategory(catalog, cat).isEmpty()) return@forEach
+                    if (!toneMode) {
                         CategoryChip(
-                            label = cat.label,
-                            active = category == cat,
-                            onClick = { category = cat },
+                            label = FilterCatalog.ALL_LABEL,
+                            active = category == null,
+                            onClick = { category = null },
+                        )
+                        FilterCategory.entries.forEach { cat ->
+                            if (FilterCatalog.inCategory(catalog, cat).isEmpty()) return@forEach
+                            CategoryChip(
+                                label = cat.label,
+                                active = category == cat,
+                                onClick = { category = cat },
+                            )
+                        }
+                        CategoryChip(
+                            label = if (importing) "导入中…" else "＋ 导入",
+                            active = false,
+                            onClick = { if (!importing) lutPicker.launch(arrayOf("*/*")) },
                         )
                     }
-                    CategoryChip(
-                        label = if (importing) "导入中…" else "＋ 导入",
-                        active = false,
-                        onClick = { if (!importing) lutPicker.launch(arrayOf("*/*")) },
-                    )
                 }
-                val visible = FilterCatalog.inCategory(catalog, category)
-                if (visible.isEmpty()) {
-                    Text(
-                        "「我的导入」还没有内容：点上方「＋ 导入」选一支 .cube",
-                        fontSize = 11.sp, color = CreamFaint,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                    )
-                } else {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                if (toneMode) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        items(visible, key = { it.id }) { e ->
-                            FilterThumb(
-                                entry = e,
-                                bitmap = thumbs[e.id],
-                                active = selection?.entry?.id == e.id,
-                                // 换滤镜沿用当前强度：强度是滤镜的参数，不该每换一支就跳回 100%
-                                onClick = { selection = FilterSelection(e, selection?.rawStrength ?: 1f) },
+                        ToneParam.entries.forEach { param ->
+                            val modified = tone.isModified(param)
+                            CategoryChip(
+                                label = if (modified) "${param.label}·" else param.label,
+                                active = activeToneParam == param,
+                                onClick = { activeToneParam = param },
                             )
+                        }
+                        if (!tone.isIdentity) {
+                            CategoryChip(
+                                label = "重置调色",
+                                active = false,
+                                onClick = { tone = ToneAdjustments.IDENTITY },
+                            )
+                        }
+                    }
+                    val currentVal = tone.valueOf(activeToneParam)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(activeToneParam.label, fontSize = 11.sp, color = Accent)
+                        Slider(
+                            value = currentVal,
+                            onValueChange = { v -> tone = tone.withValue(activeToneParam, v) },
+                            valueRange = activeToneParam.min..activeToneParam.max,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Accent,
+                                activeTrackColor = Accent,
+                                inactiveTrackColor = DividerCream,
+                            ),
+                            modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+                        )
+                        Text(
+                            activeToneParam.formatValue(currentVal),
+                            fontSize = 11.sp, color = InkTeal,
+                            modifier = Modifier
+                                .widthIn(min = 38.dp)
+                                .luminaClickable(pressScale = 0.9f, haptic = LuminaHaptic.Tick) {
+                                    tone = tone.withValue(activeToneParam, 0f)
+                                },
+                        )
+                    }
+                } else {
+                    val visible = FilterCatalog.inCategory(catalog, category)
+                    if (visible.isEmpty()) {
+                        Text(
+                            "「我的导入」还没有内容：点上方「＋ 导入」选一支 .cube",
+                            fontSize = 11.sp, color = CreamFaint,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        )
+                    } else {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            items(visible, key = { it.id }) { e ->
+                                FilterThumb(
+                                    entry = e,
+                                    bitmap = thumbs[e.id],
+                                    active = selection?.entry?.id == e.id,
+                                    // 换滤镜沿用当前强度：强度是滤镜的参数，不该每换一支就跳回 100%
+                                    onClick = { selection = FilterSelection(e, selection?.rawStrength ?: 1f) },
+                                )
+                            }
                         }
                     }
                 }
@@ -452,7 +567,7 @@ internal fun FilterStudioOverlay(
                     }
                 }
                 val sel = selection
-                if (sel != null) {
+                if (!toneMode && sel != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -505,9 +620,9 @@ internal fun FilterStudioOverlay(
                                 },
                         )
                     }
-                } else if (!enhanceEnabled) {
+                } else if (!hasAnyEdit && !toneMode) {
                     Text(
-                        "点「✦ 增强」一键优化，或挑一支滤镜；长按预览可对比原图",
+                        "点「✦ 增强」一键优化，或切「调色」/ 挑一支滤镜；长按预览可对比原图",
                         fontSize = 11.sp, color = CreamFaint,
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
                     )

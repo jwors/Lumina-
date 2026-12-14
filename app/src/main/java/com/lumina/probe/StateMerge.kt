@@ -33,5 +33,7 @@ internal object StateMerge {
         imagegen = if (state.imagegen == null) base.imagegen else state.imagegen,
         // M5 遥控：部分状态包不得冲掉（进出遥控页走 emitRemote 专用发射器）
         remote = if (state.remote == null) base.remote else state.remote,
+        // 滤镜台最近保存配方摘要：部分状态包不得冲掉
+        lastStudioRecipeSummary = state.lastStudioRecipeSummary ?: base.lastStudioRecipeSummary,
     )
 }

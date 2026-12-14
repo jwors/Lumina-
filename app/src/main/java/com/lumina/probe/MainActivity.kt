@@ -19,6 +19,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -42,6 +47,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -84,13 +94,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lumina.ptp.CameraObject
@@ -994,6 +1008,21 @@ private fun GallerySelectBar(
                 "已选 $selectedCount 张",
                 fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkTeal,
             )
+            if (state.lastStudioRecipeSummary != null) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "✦ 套用调色",
+                    fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = AccentDeep,
+                    modifier = Modifier
+                        .luminaClickable(
+                            pressScale = 0.92f,
+                            haptic = LuminaHaptic.Tap,
+                            shape = RoundedCornerShape(10.dp),
+                        ) { controller.applyLastStudioRecipeToSelected() }
+                        .background(PillActive, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                )
+            }
             Spacer(Modifier.weight(1f))
             Text(
                 "取消",
@@ -1118,6 +1147,8 @@ private fun GalleryViewerOverlay(
     // M3-06：查看器内的单张删除（与多选底栏同款确认弹窗）
     var deleteTarget by remember { mutableStateOf<GalleryItem?>(null) }
     val pagerState = rememberPagerState(initialPage = startIndex, pageCount = { items.size })
+    var viewerZoomed by remember { mutableStateOf(false) }
+    LaunchedEffect(pagerState.currentPage) { viewerZoomed = false }
     Box(modifier = Modifier.fillMaxSize().background(Lightbox)) {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
             Box(
@@ -1174,9 +1205,15 @@ private fun GalleryViewerOverlay(
             }
             HorizontalPager(
                 state = pagerState,
+                userScrollEnabled = !viewerZoomed,
                 modifier = Modifier.weight(1f),
             ) { page ->
-                ViewerImage(items.getOrNull(page) ?: return@HorizontalPager)
+                ViewerImage(
+                    gi = items.getOrNull(page) ?: return@HorizontalPager,
+                    onZoomChanged = { zoomed ->
+                        if (page == pagerState.currentPage) viewerZoomed = zoomed
+                    },
+                )
             }
             ViewerToolbar(
                 gi = items.getOrNull(pagerState.currentPage),
@@ -1327,13 +1364,26 @@ private fun ShareSheetBody(gi: GalleryItem, controller: ProbeController) {
 /** 两档（规格 §3.7）。 */
 enum class ShareMode { POSTER, ORIGINAL }
 
-/** 查看器大图：按屏宽 downsample 解码（走同一 ThumbCache 账本；NEF 优先内嵌预览）。 */
+/** 查看器大图：按屏宽 downsample 解码；支持双指捏合缩放、拖动平移、双击 2.5× 验焦与按住对比原片。 */
 @Composable
-private fun ViewerImage(gi: GalleryItem) {
+private fun ViewerImage(
+    gi: GalleryItem,
+    onZoomChanged: (Boolean) -> Unit = {},
+) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val cfg = LocalConfiguration.current
     val isRaw = gi.name.uppercase().let { it.endsWith(".NEF") || it.endsWith(".NRW") }
-    val src = gi.workRelPath ?: gi.fallbackRelPath ?: gi.relPath
+    val hasWork = gi.workRelPath != null
+    var compareMaster by remember(gi.relPath) { mutableStateOf(false) }
+    var scale by remember(gi.relPath) { mutableStateOf(1f) }
+    var offset by remember(gi.relPath) { mutableStateOf(Offset.Zero) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val src = if (compareMaster && hasWork) {
+        gi.fallbackRelPath ?: gi.relPath
+    } else {
+        gi.workRelPath ?: gi.fallbackRelPath ?: gi.relPath
+    }
     val viewerKey = ThumbCache.viewerKey(src)
     val load by produceState<ThumbLoad>(ThumbLoad.Loading, key1 = viewerKey, key2 = gi.workRev) {
         val hit = ThumbCache.get<android.graphics.Bitmap>(viewerKey)
@@ -1359,35 +1409,154 @@ private fun ViewerImage(gi: GalleryItem) {
             ThumbLoad.Missing
         }
     }
-    when (val state = load) {
-        is ThumbLoad.Ready -> Image(
-            bitmap = state.bitmap.asImageBitmap(),
-            contentDescription = gi.name,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 4.dp)
-                .clip(RoundedCornerShape(8.dp)),
-        )
-        ThumbLoad.Loading -> Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            CircularProgressIndicator(color = InkTeal, trackColor = DividerCream)
-        }
-        ThumbLoad.Missing -> Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(
-                if (isRaw) "RAW 无内嵌预览" else "图片无法解码",
-                fontSize = 15.sp, color = SageText,
+
+    fun clampOffset(raw: Offset, s: Float): Offset {
+        if (s <= 1.01f || boxSize.width <= 0 || boxSize.height <= 0) return Offset.Zero
+        val maxX = (s - 1f) * boxSize.width / 2f
+        val maxY = (s - 1f) * boxSize.height / 2f
+        return Offset(raw.x.coerceIn(-maxX, maxX), raw.y.coerceIn(-maxY, maxY))
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { boxSize = it },
+    ) {
+        when (val state = load) {
+            is ThumbLoad.Ready -> Image(
+                bitmap = state.bitmap.asImageBitmap(),
+                contentDescription = gi.name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .pointerInput(gi.relPath) {
+                        detectTapGestures(
+                            onDoubleTap = { tap ->
+                                if (scale > 1.05f) {
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                    onZoomChanged(false)
+                                } else {
+                                    val targetScale = 2.5f
+                                    val cx = boxSize.width / 2f
+                                    val cy = boxSize.height / 2f
+                                    val raw = Offset(
+                                        (cx - tap.x) * (targetScale - 1f),
+                                        (cy - tap.y) * (targetScale - 1f),
+                                    )
+                                    scale = targetScale
+                                    offset = clampOffset(raw, targetScale)
+                                    onZoomChanged(true)
+                                }
+                            },
+                        )
+                    }
+                    .pointerInput(gi.relPath) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                val pointerCount = event.changes.count { it.pressed }
+                                if (pointerCount >= 2 || scale > 1.01f) {
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                                    val nextOffset = if (nextScale <= 1.01f) {
+                                        Offset.Zero
+                                    } else {
+                                        clampOffset(offset + pan, nextScale)
+                                    }
+                                    scale = nextScale
+                                    offset = nextOffset
+                                    onZoomChanged(nextScale > 1.01f)
+                                    if (pointerCount >= 2 || nextScale > 1.01f) {
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
             )
+            ThumbLoad.Loading -> Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CircularProgressIndicator(color = InkTeal, trackColor = DividerCream)
+            }
+            ThumbLoad.Missing -> Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    if (isRaw) "RAW 无内嵌预览" else "图片无法解码",
+                    fontSize = 15.sp, color = SageText,
+                )
+                Text(
+                    if (isRaw) "这张 NEF 没有相机写入的 JPEG 预览" else "文件可能损坏或格式不支持",
+                    fontSize = 11.sp, color = CreamFaint,
+                )
+            }
+        }
+        if (compareMaster && hasWork) {
             Text(
-                if (isRaw) "这张 NEF 没有相机写入的 JPEG 预览" else "文件可能损坏或格式不支持",
-                fontSize = 11.sp, color = CreamFaint,
+                "原片 Master",
+                fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = AccentDeep,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 18.dp, top = 12.dp)
+                    .background(PillActive.copy(alpha = 0.92f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+        if (scale > 1.05f) {
+            Text(
+                String.format(java.util.Locale.US, "%.1f×", scale),
+                fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = InkTeal,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 18.dp, top = 12.dp)
+                    .luminaClickable(pressScale = 0.92f, haptic = LuminaHaptic.Tick) {
+                        scale = 1f
+                        offset = Offset.Zero
+                        onZoomChanged(false)
+                    }
+                    .background(CardBg.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+        if (hasWork) {
+            Text(
+                if (compareMaster) "原片" else "按住比原片",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (compareMaster) AccentDeep else InkTeal,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 18.dp, bottom = 12.dp)
+                    .background(
+                        if (compareMaster) PillActive.copy(alpha = 0.95f) else CardBg.copy(alpha = 0.82f),
+                        RoundedCornerShape(14.dp),
+                    )
+                    .pointerInput(gi.relPath) {
+                        detectTapGestures(
+                            onPress = {
+                                compareMaster = true
+                                tryAwaitRelease()
+                                compareMaster = false
+                            },
+                        )
+                    }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
             )
         }
     }
