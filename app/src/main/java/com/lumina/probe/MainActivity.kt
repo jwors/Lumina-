@@ -69,6 +69,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -1995,7 +1996,7 @@ private fun CameraRow(
     }
 }
 
-/** 滤镜库页（M3 交互）：滤镜包卡片（封面+步链）→ 点卡片开确认弹层 → 选择范围执行。 */
+/** 配方库页（Skill Cards）：清晰页头 + 云状态 + 目标照片上下文 + 卡片列表（溢出菜单）→ 确认弹层。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RecipePage(
@@ -2011,6 +2012,8 @@ private fun RecipePage(
     var pendingDelete by remember { mutableStateOf<CardUi?>(null) }
     // 导出双段流程：先记下要导的卡，launcher 回调再把 JSON 写 uri
     var pendingExport: CardUi? by remember { mutableStateOf<CardUi?>(null) }
+    var importMenuOpen by remember { mutableStateOf(false) }
+
     val exportLauncher = rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json"),
     ) { uri: android.net.Uri? ->
@@ -2027,83 +2030,234 @@ private fun RecipePage(
         androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia(),
     ) { uri: android.net.Uri? -> uri?.let { controller.importFromAlbum(it) } }
 
+    val selJpeg = state.passSelectedNames.count { isJpegName(it) }
+    val selNonJpeg = state.passSelectedNames.size - selJpeg
+    val totalJpeg = state.galleryItems.count { isJpegName(it.name) }
+
     Column(modifier = modifier) {
         if (state.cardsLoading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(),
-                color = InkTeal, trackColor = DividerCream)
-            Text("配方库盘点中…", fontSize = 12.sp, color = SageText,
-                modifier = Modifier.padding(top = 4.dp))
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = Accent,
+                trackColor = DividerCream,
+            )
+            Spacer(Modifier.height(6.dp))
         }
-        Text(if (state.cardsLoading) "" else state.connectionText, fontSize = 14.sp, color = SageText)
-        if (state.cardStatus.isNotBlank()) {
-            Text(state.cardStatus, fontSize = 12.sp, color = InkTeal,
-                modifier = Modifier.padding(top = 4.dp))
-        }
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .luminaClickable(
-                        pressScale = 0.92f,
-                        haptic = LuminaHaptic.Tick,
-                        shape = RoundedCornerShape(999.dp),
-                        rippleColor = CardBg,
-                    ) {
-                        importLauncher.launch(arrayOf("application/json", "text/*"))
-                    }
-                    .background(Accent, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-            ) {
-                Text("卡片", fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold, color = CardBg)
-            }
-            Spacer(Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .luminaClickable(pressScale = 0.92f, haptic = LuminaHaptic.Tick) {
-                        skillLauncher.launch(arrayOf("text/*", "text/markdown"))
-                    }
-                    .background(PillActive)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            ) {
-                Text("SKILL", fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold, color = AccentDeep)
-            }
-            Spacer(Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .luminaClickable(pressScale = 0.92f, haptic = LuminaHaptic.Tick) {
-                        albumLauncher.launch(
-                            androidx.activity.result.PickVisualMediaRequest(
-                                androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly,
-                            ),
+
+        // 顶栏：数量 + 云状态徽章 + 统一「＋ 导入」胶囊菜单
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    if (state.cardsLoading) "正在盘点配方库…" else "共 ${state.cards.size} 个处理配方",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = SageText,
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (state.cloudEnabled) {
+                        Text(
+                            "● 云处理已开启",
+                            fontSize = 11.sp,
+                            color = Accent,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    } else {
+                        Text(
+                            "⚠ 云处理已关闭 · 去开启 ›",
+                            fontSize = 11.5.sp,
+                            color = WarnBrown,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .luminaClickable(
+                                    pressScale = 0.94f,
+                                    haptic = LuminaHaptic.Tick,
+                                    shape = RoundedCornerShape(8.dp),
+                                ) { onOpenSettings() }
+                                .background(WarnBrown.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
-                    .background(PillActive)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            ) {
-                Text("⤵ 相册", fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold, color = AccentDeep)
+                }
             }
-            Spacer(Modifier.width(12.dp))
+
+            Box {
+                Box(
+                    modifier = Modifier
+                        .luminaClickable(
+                            pressScale = 0.94f,
+                            haptic = LuminaHaptic.Tap,
+                            shape = RoundedCornerShape(999.dp),
+                            rippleColor = CardBg,
+                        ) { importMenuOpen = true }
+                        .background(Accent, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "＋ 导入",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = CardBg,
+                    )
+                }
+                androidx.compose.material3.DropdownMenu(
+                    expanded = importMenuOpen,
+                    onDismissRequest = { importMenuOpen = false },
+                ) {
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text("导入 JSON 配方", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = InkTeal)
+                                Text("标准 Lumina Skill Card (.json)", fontSize = 11.sp, color = CreamFaint)
+                            }
+                        },
+                        onClick = {
+                            importMenuOpen = false
+                            importLauncher.launch(arrayOf("application/json", "text/*"))
+                        },
+                    )
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text("导入 SKILL.md", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = InkTeal)
+                                Text("从 Markdown 技能说明转为配方", fontSize = 11.sp, color = CreamFaint)
+                            }
+                        },
+                        onClick = {
+                            importMenuOpen = false
+                            skillLauncher.launch(arrayOf("text/*", "text/markdown"))
+                        },
+                    )
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text("从系统相册引入照片", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = InkTeal)
+                                Text("导入一张照片到图库供配方测试", fontSize = 11.sp, color = CreamFaint)
+                            }
+                        },
+                        onClick = {
+                            importMenuOpen = false
+                            albumLauncher.launch(
+                                androidx.activity.result.PickVisualMediaRequest(
+                                    androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly,
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
         }
-        Spacer(Modifier.height(8.dp))
-        if (state.passSelectedNames.isNotEmpty()) {
+
+        if (state.cardStatus.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
             Text(
-                "图库已选 ${state.passSelectedNames.size} 张 · 点卡片可直接应用到已选",
-                fontSize = 11.5.sp, color = SageText, modifier = Modifier.padding(bottom = 8.dp),
+                state.cardStatus,
+                fontSize = 12.sp,
+                color = InkTeal,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PillActive, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
             )
         }
-        if (state.cards.isEmpty()) {
+
+        Spacer(Modifier.height(10.dp))
+
+        // 目标照片上下文条：清晰告知当前会作用于哪些照片，支持一键清空勾选
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(CardBg, RoundedCornerShape(12.dp))
+                .border(
+                    1.dp,
+                    if (state.passSelectedNames.isNotEmpty()) Accent.copy(alpha = 0.45f) else DividerCream,
+                    RoundedCornerShape(12.dp),
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                if (state.passSelectedNames.isNotEmpty()) {
+                    Text(
+                        "已选 $selJpeg 张 JPEG" + if (selNonJpeg > 0) "（另有 $selNonJpeg 张非 JPEG 将跳过）" else "",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Accent,
+                    )
+                    Text(
+                        "点击下方任意配方即可应用到已选照片",
+                        fontSize = 11.sp,
+                        color = CreamFaint,
+                    )
+                } else {
+                    Text(
+                        if (totalJpeg > 0) "图库共 $totalJpeg 张 JPEG 可处理" else "图库暂无 JPEG 照片",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = InkTeal,
+                    )
+                    Text(
+                        if (totalJpeg > 0) "点击配方可处理全部，或先去图库勾选部分照片"
+                        else "先从相机导出或点击右上角「＋ 导入」引入照片",
+                        fontSize = 11.sp,
+                        color = CreamFaint,
+                    )
+                }
+            }
+            if (state.passSelectedNames.isNotEmpty()) {
+                Text(
+                    "清空",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SageText,
+                    modifier = Modifier
+                        .luminaClickable(pressScale = 0.92f, haptic = LuminaHaptic.Tick) {
+                            controller.clearPassSelection()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (state.cards.isEmpty() && !state.cardsLoading) {
             Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 18.dp)
+                    .background(CardBg, RoundedCornerShape(18.dp))
+                    .border(1.dp, DividerCream, RoundedCornerShape(18.dp))
+                    .padding(22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text("配方库已空", fontSize = 15.sp, color = SageText)
+                Text(
+                    "还没有处理配方",
+                    fontFamily = FontFamily.Serif,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkTeal,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "配方（Skill Card）把智能选滤镜与生成式排版串成可复用的自动流程。",
+                    fontSize = 12.sp,
+                    color = CreamFaint,
+                    lineHeight = 18.sp,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(16.dp))
+                PillButton(label = "导入 JSON 配方", filled = true) {
+                    importLauncher.launch(arrayOf("application/json", "text/*"))
+                }
             }
             return@Column
         }
+
         LazyColumn(modifier = Modifier.weight(1f)) {
             items(state.cards, key = { it.cardId }) { card ->
                 CardTile(
@@ -2116,6 +2270,7 @@ private fun RecipePage(
                     onDelete = { pendingDelete = card },
                 )
             }
+            item { Spacer(Modifier.height(12.dp)) }
         }
     }
     confirmCard?.let { card ->
@@ -2123,14 +2278,11 @@ private fun RecipePage(
             onDismissRequest = { confirmCard = null },
             containerColor = CardBg,
         ) {
-            // 口径与 startCardRun 一致：图库勾选里的非 JPEG（NEF 等）会由入队层自动滤掉，计数先对齐展示
-            val selJpeg = state.passSelectedNames.count { isJpegName(it) }
-            val selTotal = state.passSelectedNames.size
             CardConfirmSheet(
                 card = card,
                 selectedCount = selJpeg,
-                totalJpeg = state.galleryItems.count { isJpegName(it.name) },
-                hintCount = if (selTotal > selJpeg) selTotal - selJpeg else 0,
+                totalJpeg = totalJpeg,
+                hintCount = selNonJpeg,
                 cloudEnabled = state.cloudEnabled,
                 onConfirm = { selectedOnly ->
                     controller.startCardRun(card.cardId, selectedOnly = selectedOnly)
@@ -2201,7 +2353,7 @@ private fun RecipePage(
     }
 }
 
-/** 确认弹层：滤镜包摘要 + 步链 + 两个范围 CTA（已选 JPEG 为 0 时禁用；云开关关 = 全部禁用并亮闸门）。 */
+/** 确认弹层：配方摘要 + 编号步骤标签 + 动态主次范围 CTA（有勾选时优先主推「应用到已选」）。 */
 @Composable
 private fun CardConfirmSheet(
     card: CardUi,
@@ -2212,63 +2364,148 @@ private fun CardConfirmSheet(
     onConfirm: (selectedOnly: Boolean) -> Unit,
     onOpenSettings: () -> Unit = {},
 ) {
-    Column(modifier = Modifier.padding(horizontal = 24.dp).padding(bottom = 20.dp)) {
-        Text("${card.name}${if (card.imported) "（导入）" else ""}", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = InkTeal)
-        Spacer(Modifier.height(4.dp))
-        Text("v${card.version} · ${card.stepsCount} 步 · ${card.steps.joinToString(" → ")}", fontSize = 13.sp, color = SageText)
-        Spacer(Modifier.height(4.dp))
-        Text("对所选 Master 逐张串行执行；可中途返回，后台继续。", fontSize = 12.sp, color = CreamFaint)
+    Column(modifier = Modifier.padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                card.name,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = InkTeal,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "v${card.version}",
+                fontSize = 11.sp,
+                color = SageText,
+                modifier = Modifier
+                    .background(DividerCream.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+            if (card.imported) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "导入",
+                    fontSize = 10.5.sp,
+                    color = AccentDeep,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .background(PillActive, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            card.steps.forEachIndexed { idx, step ->
+                Text(
+                    "${idx + 1}. $step",
+                    fontSize = 11.5.sp,
+                    color = InkTeal,
+                    modifier = Modifier
+                        .background(DividerCream.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "对所选照片逐张串行执行；可随时收起弹层，后台继续运行。",
+            fontSize = 12.sp,
+            color = CreamFaint,
+        )
         if (card.skippedSteps > 0) {
             Spacer(Modifier.height(6.dp))
             Text(
-                "⚠ 卡内 ${card.skippedSteps} 个标注/文案步骤已停用，执行时跳过。",
-                fontSize = 11.sp, color = WarnBrown, fontWeight = FontWeight.SemiBold,
+                "⚠ 卡内 ${card.skippedSteps} 个旧版标注/文案步骤已停用，执行时会自动跳过。",
+                fontSize = 11.sp,
+                color = WarnBrown,
+                fontWeight = FontWeight.SemiBold,
             )
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(18.dp))
         if (!cloudEnabled) {
-            // 闸门前置：云开关关 = 两个 CTA 一并禁用（老实告诉用户为什么，别让点击无声吞掉）
-            Text(
-                "⚠ 云处理总开关是关的：先到「设置」打开开关并确认 LLM key 已填。",
-                fontSize = 13.sp, color = WarnBrown, fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.height(6.dp))
-            Spacer(Modifier.height(14.dp))
-            PillButton(
-                label = "去设置 Tab 开云处理",
-                filled = true,
-            ) { onOpenSettings() }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "打开后回到本页重新点开这张配方即可执行。",
-                fontSize = 11.sp, color = CreamFaint,
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(WarnBrown.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+                    .border(1.dp, WarnBrown.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                    .padding(14.dp),
+            ) {
+                Text(
+                    "云处理总开关尚未开启",
+                    fontSize = 13.5.sp,
+                    color = WarnBrown,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "请先到「设置」开启云处理并确认模型 Key 已配置，返回后即可执行。",
+                    fontSize = 12.sp,
+                    color = SageText,
+                )
+                Spacer(Modifier.height(12.dp))
+                PillButton(label = "去设置开启云处理", filled = true) { onOpenSettings() }
+            }
             return@Column
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            PillButton(
-                label = "应用到已选 ${selectedCount} 张",
-                filled = false,
-                enabled = selectedCount > 0,
-            ) { onConfirm(true) }
-            Spacer(Modifier.width(12.dp))
-            PillButton(
-                label = "应用到全部 ${totalJpeg} 张",
-                filled = true,
-                enabled = totalJpeg > 0,
-            ) { onConfirm(false) }
+        // 主次自适应：用户从图库勾选过来时，把「应用到已选」升为金色主 CTA，避免误触「应用到全部」
+        val prioritizeSelected = selectedCount > 0
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (prioritizeSelected) {
+                PillButton(
+                    label = "全部 $totalJpeg 张",
+                    filled = false,
+                    enabled = totalJpeg > 0,
+                ) { onConfirm(false) }
+                Spacer(Modifier.weight(1f))
+                PillButton(
+                    label = "应用到已选 $selectedCount 张",
+                    filled = true,
+                    enabled = true,
+                ) { onConfirm(true) }
+            } else {
+                PillButton(
+                    label = "已选 0 张",
+                    filled = false,
+                    enabled = false,
+                ) { onConfirm(true) }
+                Spacer(Modifier.weight(1f))
+                PillButton(
+                    label = "应用到全部 $totalJpeg 张",
+                    filled = true,
+                    enabled = totalJpeg > 0,
+                ) { onConfirm(false) }
+            }
         }
         if (selectedCount == 0) {
-            Text("图库尚未勾选 JPEG；或直接应用全部。", fontSize = 11.sp, color = CreamFaint,
-                modifier = Modifier.padding(top = 6.dp))
+            Text(
+                "图库尚未勾选 JPEG，可直接处理全部或返回图库勾选。",
+                fontSize = 11.sp,
+                color = CreamFaint,
+                modifier = Modifier.padding(top = 8.dp),
+            )
         } else if (hintCount > 0) {
-            Text("勾选中另有 ${hintCount} 张非 JPEG（NEF 等），执行时会自动跳过。",
-                fontSize = 11.sp, color = CreamFaint, modifier = Modifier.padding(top = 6.dp))
+            Text(
+                "勾选中另有 $hintCount 张非 JPEG（NEF 等），执行时会自动跳过。",
+                fontSize = 11.sp,
+                color = CreamFaint,
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
     }
 }
 
-/** 滤镜包卡片（点击进确认弹层；封面取卡 id 的确定性双色渐变）。 */
+/** 配方卡片：字母徽章封面 + 类型标签 + 步骤胶囊 + 右侧 48dp「⋯」溢出菜单（避免误触删除）。 */
 @Composable
 private fun CardTile(
     card: CardUi,
@@ -2277,59 +2514,153 @@ private fun CardTile(
     onDelete: () -> Unit,
 ) {
     val palettes = listOf(
-        listOf(0xFF7A8A80, 0xFF2C352F),   // 山雾（冷灰绿）
-        listOf(0xFFC9A06A, 0xFF4D3222),   // 街角胶片（暖棕）
-        listOf(0xFF6B7F8E, 0xFF2A3440),   // 通用蓝灰
+        listOf(0xFF4F665B, 0xFF1F2B25),   // 山雾松绿
+        listOf(0xFF9C7847, 0xFF3A2716),   // 胶片暖金
+        listOf(0xFF4A6073, 0xFF1E2934),   // 暮蓝石板
     )
     val pair = palettes[card.cardId.hashCode().mod(palettes.size)]
     val cover1 = Color(pair[0])
     val cover2 = Color(pair[1])
+    val typeLabel = when {
+        card.steps.any { it.contains("海报") || it.contains("生成") || it.contains("风格") } -> "生成式"
+        card.steps.any { it.contains("滤镜") } -> "智能滤镜"
+        card.imported -> "自定义"
+        else -> "配方"
+    }
+    val monogram = card.name.trim().firstOrNull()?.uppercase() ?: "Z"
+    var menuOpen by remember { mutableStateOf(false) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp)
-            .luminaClickable(pressScale = 0.985f, haptic = LuminaHaptic.None, shape = RoundedCornerShape(14.dp)) { onClick() }
-            .background(CardBg, RoundedCornerShape(14.dp))
-            .border(1.dp, DividerCream, RoundedCornerShape(14.dp))
-            .padding(10.dp),
+            .padding(vertical = 6.dp)
+            .luminaClickable(
+                pressScale = 0.985f,
+                haptic = LuminaHaptic.Tick,
+                shape = RoundedCornerShape(16.dp),
+            ) { onClick() }
+            .background(CardBg, RoundedCornerShape(16.dp))
+            .border(1.dp, DividerCream, RoundedCornerShape(16.dp))
+            .padding(start = 12.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .width(64.dp)
-                .height(64.dp)
-                .background(Brush.linearGradient(listOf(cover1, cover2)), RoundedCornerShape(8.dp)),
-            contentAlignment = Alignment.BottomStart,
+                .size(58.dp)
+                .background(Brush.linearGradient(listOf(cover1, cover2)), RoundedCornerShape(12.dp)),
         ) {
             Text(
+                monogram,
+                fontFamily = FontFamily.Serif,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xE6F7F1E5),
+                modifier = Modifier.align(Alignment.Center),
+            )
+            Text(
                 "v${card.version}",
-                fontSize = 9.sp, color = Color(0xB3FFFFFF),
-                modifier = Modifier.padding(4.dp),
+                fontSize = 8.5.sp,
+                color = Color(0xB3FFFFFF),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 5.dp, bottom = 3.dp),
             )
         }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                card.name + if (card.imported) "（导入）" else "",
-                fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = InkTeal,
-            )
-            Text("${card.stepsCount} 步 · ${card.steps.joinToString(" → ")}",
-                fontSize = 11.sp, color = CreamFaint, modifier = Modifier.padding(top = 3.dp))
-            Row(modifier = Modifier.padding(top = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "导出",
-                    fontSize = 11.sp, color = Accent, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.luminaClickable(haptic = LuminaHaptic.Tick) { onExport() },
+                    card.name,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkTeal,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-                Spacer(Modifier.width(14.dp))
+                Spacer(Modifier.width(6.dp))
                 Text(
-                    "删除",
-                    fontSize = 11.sp, color = WarnBrown, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.luminaClickable(haptic = LuminaHaptic.Reject) { onDelete() },
+                    typeLabel,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AccentDeep,
+                    modifier = Modifier
+                        .background(PillActive, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+                if (card.imported) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "导入",
+                        fontSize = 10.sp,
+                        color = SageText,
+                        modifier = Modifier
+                            .background(DividerCream.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            if (card.steps.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    card.steps.forEachIndexed { idx, step ->
+                        Text(
+                            "${idx + 1} $step",
+                            fontSize = 10.5.sp,
+                            color = SageText,
+                            modifier = Modifier
+                                .background(DividerCream.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            } else {
+                Text("${card.stepsCount} 个步骤", fontSize = 11.sp, color = CreamFaint)
+            }
+            if (card.skippedSteps > 0) {
+                Text(
+                    "含 ${card.skippedSteps} 个已停用步骤",
+                    fontSize = 10.sp,
+                    color = WarnBrown,
+                    modifier = Modifier.padding(top = 4.dp),
                 )
             }
         }
-        Text("›", fontSize = 18.sp, color = CreamFaint)
+        Box {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .luminaClickable(
+                        pressScale = 0.88f,
+                        haptic = LuminaHaptic.Tick,
+                        shape = RoundedCornerShape(999.dp),
+                    ) { menuOpen = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("⋯", fontSize = 18.sp, color = SageText, fontWeight = FontWeight.Bold)
+            }
+            androidx.compose.material3.DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+            ) {
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Text("导出 JSON", fontSize = 13.5.sp, color = InkTeal) },
+                    onClick = {
+                        menuOpen = false
+                        onExport()
+                    },
+                )
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Text("删除配方", fontSize = 13.5.sp, color = WarnBrown) },
+                    onClick = {
+                        menuOpen = false
+                        onDelete()
+                    },
+                )
+            }
+        }
     }
 }
 
