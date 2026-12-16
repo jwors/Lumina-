@@ -1293,6 +1293,7 @@ class ProbeController(
             val out = File(appContext.filesDir, rel)
             out.parentFile?.mkdirs()
             out.writeBytes(bytes)
+            com.lumina.work.ExifMetadata.copyToWork(src, out)
             // 同名 Work 内容已变：网格/查看器/分享缓存一并失效，否则查看器还显示上一版
             ThumbCache.invalidatePath(rel)
             val recipe = com.lumina.work.StudioRecipe(
@@ -1362,6 +1363,7 @@ class ProbeController(
                 val out = File(appContext.filesDir, rel)
                 out.parentFile?.mkdirs()
                 out.writeBytes(bytes)
+                com.lumina.work.ExifMetadata.copyToWork(src, out)
                 ThumbCache.invalidatePath(rel)
                 ok++
             } else {
@@ -1465,6 +1467,9 @@ class ProbeController(
     }
 
     /** 本地智能选片：清晰度 + dHash 相似组，每组保留最清晰一张；只改勾选，不删文件。 */
+    @Volatile
+    private var undoSelectionSnapshot: Set<String>? = null
+
     fun smartSelect(selectedOnly: Boolean) {
         io.execute {
             if (culling) return@execute
@@ -1477,39 +1482,56 @@ class ProbeController(
             culling = true
             emitSelectionStatus("智能选片：分析 ${pool.size} 张…")
             try {
-                val candidates = ArrayList<CullCandidate>(pool.size)
+                // 流式特征提取：每解码一张立刻算完 24B 特征并释放灰度缓冲，避免 300 张攒爆内存
+                val features = ArrayList<com.lumina.cull.CullFeature>(pool.size)
                 for (gi in pool) {
                     val src = gi.workRelPath ?: gi.fallbackRelPath ?: gi.relPath
                     val bmp = runCatching {
                         ThumbDecode.sampled(File(appContext.filesDir, src).absolutePath, 192)
                     }.getOrNull() ?: continue
                     val gray = grayscale(bmp)
-                    candidates += CullCandidate(gi.relPath, gray, bmp.width, bmp.height)
+                    val w = bmp.width
+                    val h = bmp.height
                     bmp.recycle()
+                    features += Culling.extractFeature(CullCandidate(gi.relPath, gray, w, h))
                 }
-                if (candidates.isEmpty()) {
+                if (features.isEmpty()) {
                     emitSelectionStatus("智能选片：这些文件都解不出预览")
                     return@execute
                 }
                 // blurThreshold=0.0：v1 只做相似组去重，不凭绝对分数丢单张；真机样片后再调阈值。
                 val result = runCatching {
-                    Culling.select(candidates, similarityThreshold = 8, blurThreshold = 0.0)
+                    Culling.selectFromFeatures(features, similarityThreshold = 8, blurThreshold = 0.0)
                 }.getOrElse { e ->
                     emitSelectionStatus("智能选片失败：${e.message ?: "算法异常"}")
                     return@execute
                 }
                 val chosenRel = result.selectedIds
                 val chosen = pool.filter { it.relPath in chosenRel }.map { it.name }.toSet()
+                undoSelectionSnapshot = passSelection.toSet()
                 passSelection.clear()
                 passSelection.addAll(chosen)
                 emitSelectionStatus(
-                    "智能选片：${candidates.size} 张 → ${chosen.size} 张（${result.groups.size} 组）",
+                    status = "智能选片：${features.size} 张 → ${chosen.size} 张（${result.groups.size} 组）",
+                    canUndo = true,
                 )
-                logEvents(listOf("cull: ${candidates.size}->${chosen.size}, groups=${result.groups.size}"))
+                logEvents(listOf("cull: ${features.size}->${chosen.size}, groups=${result.groups.size}"))
             } finally {
                 culling = false
             }
         }
+    }
+
+    /** 一键撤销最近一次「智能选片」，还原选片前的勾选状态。 */
+    fun undoSmartSelect() {
+        val prev = undoSelectionSnapshot ?: return
+        undoSelectionSnapshot = null
+        passSelection.clear()
+        passSelection.addAll(prev)
+        emitSelectionStatus(
+            status = "已撤销智能选片（还原为 ${prev.size} 张）",
+            canUndo = false,
+        )
     }
 
     private fun isCullable(name: String): Boolean {
@@ -1534,11 +1556,12 @@ class ProbeController(
         return gray
     }
 
-    private fun emitSelectionStatus(status: String) {
+    private fun emitSelectionStatus(status: String, canUndo: Boolean = undoSelectionSnapshot != null) {
         lastGalleryStatus = status
         val next = lastEmitted.get().copy(
             passSelectedNames = passSelection.toSet(),
             galleryStatus = status,
+            canUndoSmartSelect = canUndo,
         )
         lastEmitted.set(next)
         mainThread.post { onState(next) }
@@ -2943,13 +2966,11 @@ class ProbeController(
                 ))
                 val dateDir = "$dirMaster/${row.dateKey}"
                 client.mkcol(dateDir)
-                val bytes = runCatching {
-                    masterStore.fileOf(row.relPath).readBytes()
-                }.getOrNull()
-                if (bytes == null) { fail++; continue }
+                val masterFile = masterStore.fileOf(row.relPath)
+                if (!masterFile.isFile) { fail++; continue }
                 val remotePath = "$dateDir/${row.origFileName}"
-                when (val o = client.put(remotePath, bytes)) {
-                    is com.lumina.dav.DavOutcome.Ok -> { done++; logEvents(listOf("dav: put ${row.relPath} ${bytes.size}B ok(${o.code})")) }
+                when (val o = client.putFile(remotePath, masterFile)) {
+                    is com.lumina.dav.DavOutcome.Ok -> { done++; logEvents(listOf("dav: put ${row.relPath} ${masterFile.length()}B ok(${o.code})")) }
                     else -> {
                         fail++
                         logEvents(listOf("dav: put $remotePath fail=${o}"))
@@ -3409,6 +3430,8 @@ data class ProbeUiState(
     val remote: RemoteUi? = null,
     /** 滤镜台最近保存配方摘要（供图库多选底栏「套用配方」展示） */
     val lastStudioRecipeSummary: String? = null,
+    /** 智能选片后可一键撤销还原 */
+    val canUndoSmartSelect: Boolean = false,
 )
 
 /** 遥控页阶段 */

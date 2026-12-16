@@ -99,6 +99,43 @@ object ThumbDecode {
     /** NEF 预览提取要整文件读入；同一时刻只放一个，避免网格首屏并发解码把内存打爆。 */
     private val nefLock = Any()
 
+    /** 带磁盘缓存的降采样解码（图库 256px 网格专用，重开 App 秒出缩略图，避免重复解析 NEF）。
+     *  缓存键包含路径 + 修改时间 + 文件体积 + 目标尺寸，源文件覆写后自动失效。 */
+    fun sampledCached(cacheDir: File, file: File, target: Int): android.graphics.Bitmap? {
+        if (!file.isFile) return null
+        val thumbDir = File(cacheDir, "thumbs")
+        val keyHash = diskKey(file.absolutePath, file.lastModified(), file.length(), target)
+        val cached = File(thumbDir, "$keyHash.jpg")
+        if (cached.isFile && cached.length() > 0L) {
+            val hit = runCatching { android.graphics.BitmapFactory.decodeFile(cached.absolutePath) }.getOrNull()
+            if (hit != null) return hit
+            cached.delete()
+        }
+        val bmp = sampled(file.absolutePath, target) ?: return null
+        runCatching {
+            if (!thumbDir.exists()) thumbDir.mkdirs()
+            java.io.FileOutputStream(cached).use { out ->
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, out)
+            }
+            pruneDiskCacheIfNeeded(thumbDir)
+        }
+        return bmp
+    }
+
+    internal fun diskKey(path: String, lastModified: Long, length: Long, target: Int): String {
+        val raw = "$path|$lastModified|$length|$target"
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun pruneDiskCacheIfNeeded(dir: File) {
+        val files = dir.listFiles() ?: return
+        if (files.size <= 600) return
+        files.sortedBy { it.lastModified() }
+            .take(files.size - 450)
+            .forEach { it.delete() }
+    }
+
     /** 通用降采样解码（对齐 M1 的 bounds-then-decode 两段式；缺图/非图返回 null）。
      *  NEF/NRW 先抽内嵌 JPEG 预览，再做同样的降采样——不解 RAW 像素；
      *  两路均按 EXIF Orientation 旋转/翻转，确保竖拍照片在网格、查看器与滤镜台方向正确。 */

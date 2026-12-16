@@ -651,6 +651,14 @@ private fun GalleryPage(
     // 查看/多选状态放函数体层：查看器覆盖层在 Column 收口后仍要能给整页上盖
     var viewerStart by remember { mutableStateOf<Int?>(null) }
     var viewFeed by remember { mutableStateOf(false) }
+    var stackRawPairs by remember { mutableStateOf(false) }
+    val hasBothRawAndJpg = remember(state.galleryItems) {
+        state.galleryItems.any { isJpegName(it.name) } && state.galleryItems.any { !isJpegName(it.name) }
+    }
+    val visibleCells = remember(state.galleryItems, stackRawPairs) {
+        if (stackRawPairs) GalleryStack.stack(state.galleryItems)
+        else state.galleryItems.map { StackedGalleryItem(it) }
+    }
     // M3-06：多选删除待确认清单（查看器有自己的同款弹窗）
     var deleteTargets by remember { mutableStateOf<List<GalleryItem>>(emptyList()) }
     val albumLauncher = rememberLauncherForActivityResult(
@@ -690,8 +698,33 @@ private fun GalleryPage(
             Text("图库加载中…", fontSize = 12.sp, color = SageText,
                 modifier = Modifier.padding(top = 4.dp))
         }
-        if (state.galleryStatus.isNotBlank()) {
-            Text(state.galleryStatus, fontSize = 12.sp, color = CreamFaint)
+        if (state.galleryStatus.isNotBlank() || state.canUndoSmartSelect) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (state.galleryStatus.isNotBlank()) {
+                    Text(
+                        state.galleryStatus,
+                        fontSize = 12.sp,
+                        color = CreamFaint,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (state.canUndoSmartSelect) {
+                    Text(
+                        "撤销选片",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Accent,
+                        modifier = Modifier
+                            .luminaClickable(pressScale = 0.92f, haptic = LuminaHaptic.Tick) {
+                                controller.undoSmartSelect()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(8.dp))
         if (state.galleryItems.isEmpty()) {
@@ -720,6 +753,21 @@ private fun GalleryPage(
                     .padding(horizontal = 10.dp, vertical = 6.dp),
             )
             Modifier.weight(1f).let { Spacer(modifier = it) }
+            if (hasBothRawAndJpg) {
+                Text(
+                    if (stackRawPairs) "✓ 合并RAW" else "合并RAW",
+                    fontSize = 11.sp,
+                    color = if (stackRawPairs) CardBg else AccentDeep,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .luminaClickable(pressScale = 0.92f, haptic = LuminaHaptic.Tick) {
+                            stackRawPairs = !stackRawPairs
+                        }
+                        .background(if (stackRawPairs) Accent else PillActive, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                )
+            }
             Text(
                 "✦ 智能选片",
                 fontSize = 11.sp,
@@ -750,7 +798,7 @@ private fun GalleryPage(
             horizontalArrangement = Arrangement.spacedBy(3.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            state.galleryItems.groupBy { it.dateKey }.forEach { (dateKey, items) ->
+            visibleCells.groupBy { it.primary.dateKey }.forEach { (dateKey, items) ->
                 item(key = "gday-$dateKey", span = { GridItemSpan(3) }) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -763,7 +811,7 @@ private fun GalleryPage(
                             fontSize = 11.sp, color = CreamFaint,
                             modifier = Modifier.padding(bottom = 4.dp),
                         )
-                        if (items.any { it.smartCount > 0 }) {
+                        if (items.any { it.primary.smartCount > 0 }) {
                             Text(
                                 "  ⚡",
                                 fontSize = 11.sp, color = CreamFaint,
@@ -772,10 +820,12 @@ private fun GalleryPage(
                         }
                     }
                 }
-                items.forEach { gi ->
+                items.forEach { stacked ->
+                    val gi = stacked.primary
                     item(key = "g-${gi.relPath}") {
                         GalleryCell(
                             gi = gi,
+                            rawPlusJpg = stacked.isRawPlusJpg,
                             checked = state.passSelectedNames.contains(gi.name),
                             onCheck = { controller.togglePassSelection(gi.name) },
                             onOpen = {
@@ -892,6 +942,7 @@ private sealed interface ThumbLoad {
 @Composable
 private fun GalleryCell(
     gi: GalleryItem,
+    rawPlusJpg: Boolean = false,
     checked: Boolean,
     onCheck: () -> Unit,
     onOpen: () -> Unit,
@@ -918,7 +969,7 @@ private fun GalleryCell(
                 return@produceState
             }
             val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                ThumbDecode.sampled(java.io.File(context.filesDir, src).absolutePath, target = 256)
+                ThumbDecode.sampledCached(context.cacheDir, java.io.File(context.filesDir, src), target = 256)
             }
             value = if (bmp != null) {
                 ThumbCache.put(cacheKey, bmp, bmp.byteCount.toLong())
@@ -968,6 +1019,17 @@ private fun GalleryCell(
                     .align(Alignment.TopEnd)
                     .background(Color(0xCC1B231C))
                     .padding(horizontal = 3.dp, vertical = 1.dp),
+            )
+        }
+        if (rawPlusJpg) {
+            Text(
+                "RAW+JPG",
+                fontSize = 9.sp, fontWeight = FontWeight.SemiBold,
+                color = Accent,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .background(Color(0xCC141414))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
             )
         }
         // 勾选圈（顶左；圈可点，格身打开查看器）。选片是正向动作：金色粒子在圈心迸发一次。
@@ -1147,6 +1209,8 @@ private fun GalleryViewerOverlay(
     var studioItem by remember { mutableStateOf<GalleryItem?>(null) }
     // M3-06：查看器内的单张删除（与多选底栏同款确认弹窗）
     var deleteTarget by remember { mutableStateOf<GalleryItem?>(null) }
+    // 查看器拍摄参数 + 亮度直方图浮层
+    var infoItem by remember { mutableStateOf<GalleryItem?>(null) }
     val pagerState = rememberPagerState(initialPage = startIndex, pageCount = { items.size })
     var viewerZoomed by remember { mutableStateOf(false) }
     LaunchedEffect(pagerState.currentPage) { viewerZoomed = false }
@@ -1171,36 +1235,57 @@ private fun GalleryViewerOverlay(
                     modifier = Modifier.align(Alignment.Center),
                 )
                 var menuOpen by remember { mutableStateOf(false) }
-                Box(Modifier.align(Alignment.CenterEnd)) {
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        "⋯",
-                        fontSize = 18.sp, color = InkTeal,
+                        "ⓘ",
+                        fontSize = 17.sp, color = InkTeal,
                         modifier = Modifier
-                            .luminaClickable(haptic = LuminaHaptic.Tick) { menuOpen = true }
+                            .luminaClickable(haptic = LuminaHaptic.Tick) {
+                                infoItem = items.getOrNull(pagerState.currentPage)
+                            }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                     )
-                    androidx.compose.material3.DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false },
-                    ) {
-                        androidx.compose.material3.DropdownMenuItem(
-                            text = { Text("分享成片") },
-                            onClick = {
-                                menuOpen = false
-                                shareItem = items.getOrNull(pagerState.currentPage)
-                            },
+                    Box {
+                        Text(
+                            "⋯",
+                            fontSize = 18.sp, color = InkTeal,
+                            modifier = Modifier
+                                .luminaClickable(haptic = LuminaHaptic.Tick) { menuOpen = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                         )
-                        androidx.compose.material3.DropdownMenuItem(
-                            text = { Text("删除这张", color = WarnBrown) },
-                            onClick = {
-                                menuOpen = false
-                                deleteTarget = items.getOrNull(pagerState.currentPage)
-                            },
-                        )
-                        androidx.compose.material3.DropdownMenuItem(
-                            text = { Text("关闭") },
-                            onClick = { menuOpen = false; onClose() },
-                        )
+                        androidx.compose.material3.DropdownMenu(
+                            expanded = menuOpen,
+                            onDismissRequest = { menuOpen = false },
+                        ) {
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("拍摄参数与直方图") },
+                                onClick = {
+                                    menuOpen = false
+                                    infoItem = items.getOrNull(pagerState.currentPage)
+                                },
+                            )
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("分享成片") },
+                                onClick = {
+                                    menuOpen = false
+                                    shareItem = items.getOrNull(pagerState.currentPage)
+                                },
+                            )
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("删除这张", color = WarnBrown) },
+                                onClick = {
+                                    menuOpen = false
+                                    deleteTarget = items.getOrNull(pagerState.currentPage)
+                                },
+                            )
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("关闭") },
+                                onClick = { menuOpen = false; onClose() },
+                            )
+                        }
                     }
                 }
             }
@@ -1227,6 +1312,14 @@ private fun GalleryViewerOverlay(
             FilterStudioOverlay(gi = gi, controller = controller, onClose = { studioItem = null })
         }
     }
+    infoItem?.let { gi ->
+        ModalBottomSheet(
+            onDismissRequest = { infoItem = null },
+            containerColor = CardBg,
+        ) {
+            PhotoInfoSheetBody(gi = gi)
+        }
+    }
     shareItem?.let { gi ->
         ModalBottomSheet(
             onDismissRequest = { shareItem = null },
@@ -1247,6 +1340,108 @@ private fun GalleryViewerOverlay(
                 }
             },
         )
+    }
+}
+
+/** 拍摄参数 + 64 档 Rec.709 亮度直方图信息浮层（纯离线读取本地 Master EXIF 与预览像素）。 */
+@Composable
+private fun PhotoInfoSheetBody(gi: GalleryItem) {
+    val context = LocalContext.current
+    val info by produceState<Pair<com.lumina.work.PhotoExifSummary, FloatArray>?>(null, gi.relPath, gi.workRev) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val masterFile = java.io.File(context.filesDir, gi.relPath)
+            val summary = com.lumina.work.ExifMetadata.readSummary(masterFile)
+            val previewPath = gi.workRelPath ?: gi.fallbackRelPath ?: gi.relPath
+            val bmp = ThumbDecode.sampled(java.io.File(context.filesDir, previewPath).absolutePath, target = 256)
+            val hist = if (bmp != null) {
+                val h = com.lumina.work.ExifMetadata.bitmapHistogram(bmp, bins = 64)
+                bmp.recycle()
+                h
+            } else {
+                FloatArray(64)
+            }
+            summary to hist
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 26.dp)) {
+        Text(gi.name, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = InkTeal)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            if (gi.workRelPath != null) "已生成 Work 成片（非破坏性，Master 原片保留）" else "原片 Master",
+            fontSize = 11.5.sp,
+            color = if (gi.workRelPath != null) Accent else CreamFaint,
+        )
+        Spacer(Modifier.height(14.dp))
+
+        val loaded = info
+        if (loaded == null) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Accent, trackColor = DividerCream)
+            Spacer(Modifier.height(12.dp))
+        } else {
+            val (exif, hist) = loaded
+            // 亮度直方图
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(84.dp)
+                    .background(FilmBackground, RoundedCornerShape(10.dp))
+                    .border(1.dp, DividerCream, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            ) {
+                androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    // 三分参考线（暗部/中间调/高光）
+                    val gridColor = DividerCream.copy(alpha = 0.5f)
+                    drawLine(gridColor, Offset(w * 0.25f, 0f), Offset(w * 0.25f, h), strokeWidth = 1f)
+                    drawLine(gridColor, Offset(w * 0.50f, 0f), Offset(w * 0.50f, h), strokeWidth = 1f)
+                    drawLine(gridColor, Offset(w * 0.75f, 0f), Offset(w * 0.75f, h), strokeWidth = 1f)
+                    if (hist.isNotEmpty()) {
+                        val barW = w / hist.size
+                        for (i in hist.indices) {
+                            val barH = (hist[i].coerceIn(0f, 1f) * h).coerceAtLeast(1f)
+                            drawRect(
+                                color = Accent.copy(alpha = 0.82f),
+                                topLeft = Offset(i * barW, h - barH),
+                                size = androidx.compose.ui.geometry.Size(
+                                    (barW - 0.6f).coerceAtLeast(1f),
+                                    barH,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            val expLine = exif.exposureLine()
+            if (expLine.isNotBlank()) {
+                Text(
+                    expLine,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkTeal,
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+            val rows = buildList {
+                if (exif.camera.isNotBlank()) add("设备" to exif.camera)
+                if (exif.dateTime.isNotBlank()) add("拍摄时间" to exif.dateTime)
+                else add("日期" to gi.dateKey)
+                if (exif.dimensions.isNotBlank()) add("分辨率" to exif.dimensions)
+                add("原片大小" to humanBytes(if (exif.fileSizeBytes > 0L) exif.fileSizeBytes else gi.sizeBytes))
+                add("存储路径" to gi.relPath)
+            }
+            rows.forEach { (k, v) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(k, fontSize = 12.sp, color = CreamFaint, modifier = Modifier.width(72.dp))
+                    Text(v, fontSize = 12.5.sp, color = SageText)
+                }
+            }
+        }
     }
 }
 

@@ -4,7 +4,9 @@ import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
@@ -26,25 +28,32 @@ class OkHttpWebDavClient(
 
     private fun auth(): String = Credentials.basic(username, password)
 
-    private fun urlFor(remotePath: String): String {
+    internal fun urlFor(remotePath: String): String {
+        if (remotePath.startsWith("http://") || remotePath.startsWith("https://")) return remotePath
         val base = baseUrl.trimEnd('/')
-        val path = remotePath.trimEnd('/')
-        return if (path.removePrefix("/").startsWith(base.removePrefix("https://").removePrefix("http://").substringAfter('/'))) {
-            "$base/${remotePath.trimStart('/')}"
-        } else if (remotePath.startsWith("http")) {
-            remotePath
-        } else "$base/${path.trimStart('/')}"
+        val rel = remotePath.trimStart('/')
+        return if (rel.isEmpty()) base else "$base/$rel"
     }
 
     override fun put(remotePath: String, bytes: ByteArray): DavOutcome = runCatching {
         val req = Request.Builder()
             .url(urlFor(remotePath))
             .header("Authorization", auth())
-            .put(RequestBody.create("application/octet-stream".toMediaTypeOrNull(), bytes))
+            .put(bytes.toRequestBody("application/octet-stream".toMediaTypeOrNull()))
             .build()
-        client.newCall(req).execute().use { r ->
-            r.code
-        }
+        client.newCall(req).execute().use { r -> r.code }
+    }.fold(
+        { code -> if (code in 200..299) DavOutcome.Ok(code) else DavOutcome.Http(code) },
+        { DavOutcome.NetworkTimeout(it.message ?: "network") },
+    )
+
+    override fun putFile(remotePath: String, file: File): DavOutcome = runCatching {
+        val req = Request.Builder()
+            .url(urlFor(remotePath))
+            .header("Authorization", auth())
+            .put(file.asRequestBody("application/octet-stream".toMediaTypeOrNull()))
+            .build()
+        client.newCall(req).execute().use { r -> r.code }
     }.fold(
         { code -> if (code in 200..299) DavOutcome.Ok(code) else DavOutcome.Http(code) },
         { DavOutcome.NetworkTimeout(it.message ?: "network") },
@@ -55,7 +64,7 @@ class OkHttpWebDavClient(
             .url(urlFor(remotePath))
             .header("Authorization", auth())
             .header("Content-Type", "application/xml")
-            .method("MKCOL", RequestBody.create(null, ByteArray(0)))
+            .method("MKCOL", ByteArray(0).toRequestBody(null))
             .build()
         client.newCall(req).execute().use { it.code }
     }.fold(
@@ -68,7 +77,7 @@ class OkHttpWebDavClient(
             .url(urlFor(dirPath))
             .header("Authorization", auth())
             .header("Depth", "1")
-            .method("PROPFIND", RequestBody.create("application/xml".toMediaTypeOrNull(), ByteArray(0)))
+            .method("PROPFIND", ByteArray(0).toRequestBody("application/xml".toMediaTypeOrNull()))
             .build()
         client.newCall(req).execute().use { r ->
             if (r.code != 207) return null

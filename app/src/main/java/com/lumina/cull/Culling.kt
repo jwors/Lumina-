@@ -15,6 +15,13 @@ data class CullCandidate(
     val height: Int,
 )
 
+/** 轻量单张特征（仅 24 字节，流式选片时提取完即可立刻释放灰度像素缓冲）。 */
+data class CullFeature(
+    val id: String,
+    val sharpness: Double,
+    val dHash: Long,
+)
+
 /**
  * Result of [Culling.select]. Every list/map is in a deterministic order.
  *
@@ -77,6 +84,16 @@ object Culling {
      *
      * Duplicate ids: the first occurrence wins; later ones are ignored.
      */
+    /** 提取单张照片的清晰度与 64 位区域均值 dHash，供流式选片逐张调用。 */
+    fun extractFeature(candidate: CullCandidate): CullFeature {
+        val (width, height) = usableSize(candidate)
+        return CullFeature(
+            id = candidate.id,
+            sharpness = sharpness(candidate.gray, width, height),
+            dHash = dHash(candidate.gray, width, height),
+        )
+    }
+
     fun select(
         candidates: List<CullCandidate>,
         similarityThreshold: Int = 8,
@@ -86,6 +103,23 @@ object Culling {
         for (candidate in candidates) {
             if (!unique.containsKey(candidate.id)) unique[candidate.id] = candidate
         }
+        return selectFromFeatures(
+            features = unique.values.map { extractFeature(it) },
+            similarityThreshold = similarityThreshold,
+            blurThreshold = blurThreshold,
+        )
+    }
+
+    /** 基于已提取的轻量特征执行相似组聚类与最清晰挑片（峰值内存与图片分辨率无关）。 */
+    fun selectFromFeatures(
+        features: List<CullFeature>,
+        similarityThreshold: Int = 8,
+        blurThreshold: Double = 0.0,
+    ): CullResult {
+        val unique = LinkedHashMap<String, CullFeature>(features.size)
+        for (feature in features) {
+            if (!unique.containsKey(feature.id)) unique[feature.id] = feature
+        }
         val ordered = unique.values.sortedBy { it.id }
         if (ordered.isEmpty()) {
             return CullResult(emptySet(), emptyList(), emptyMap(), emptySet())
@@ -93,10 +127,9 @@ object Culling {
 
         val scores = LinkedHashMap<String, Double>(ordered.size)
         val hashes = LongArray(ordered.size)
-        ordered.forEachIndexed { index, candidate ->
-            val (width, height) = usableSize(candidate)
-            scores[candidate.id] = sharpness(candidate.gray, width, height)
-            hashes[index] = dHash(candidate.gray, width, height)
+        ordered.forEachIndexed { index, feature ->
+            scores[feature.id] = feature.sharpness
+            hashes[index] = feature.dHash
         }
 
         val groupIds = greedyGroups(hashes, similarityThreshold.coerceIn(0, MAX_HAMMING))
@@ -191,16 +224,30 @@ object Culling {
         return if (variance > 0.0) variance / (INTENSITY_SPAN * INTENSITY_SPAN) else 0.0
     }
 
-    /** 64-bit dHash: bit (row, column) is set when the left sample is darker. */
+    /** 64-bit 区域均值 dHash：对 9×8 网格做盒式平均降采样，抗手持 1px 抖动与树叶高频噪声。 */
     private fun dHash(gray: IntArray, width: Int, height: Int): Long {
         if (width < 1 || height < 1) return 0L
         var hash = 0L
+        val rowMeans = IntArray(HASH_COLUMNS)
         for (row in 0 until HASH_ROWS) {
-            val rowOffset = (row * height / HASH_ROWS) * width
+            val y0 = (row * height / HASH_ROWS).coerceAtMost(height - 1)
+            val y1 = ((row + 1) * height / HASH_ROWS).coerceAtLeast(y0 + 1).coerceAtMost(height)
+            for (col in 0 until HASH_COLUMNS) {
+                val x0 = (col * width / HASH_COLUMNS).coerceAtMost(width - 1)
+                val x1 = ((col + 1) * width / HASH_COLUMNS).coerceAtLeast(x0 + 1).coerceAtMost(width)
+                var sum = 0L
+                var count = 0
+                for (y in y0 until y1) {
+                    val rowOff = y * width
+                    for (x in x0 until x1) {
+                        sum += gray[rowOff + x]
+                        count++
+                    }
+                }
+                rowMeans[col] = if (count > 0) (sum / count).toInt() else 0
+            }
             for (column in 0 until HASH_BITS_PER_ROW) {
-                val left = column * width / HASH_COLUMNS
-                val right = (column + 1) * width / HASH_COLUMNS
-                if (gray[rowOffset + left] < gray[rowOffset + right]) {
+                if (rowMeans[column] < rowMeans[column + 1]) {
                     hash = hash or (1L shl (row * HASH_BITS_PER_ROW + column))
                 }
             }

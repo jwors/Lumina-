@@ -123,7 +123,7 @@ class PassExecutor(
             if (outcome is com.lumina.llm.LlmOutcome.Text) {
                 last = outcome
                 sink.saveLedger(
-                    ledgerName(), cfg.model, prompt.length, jpeg != null,
+                    ledgerName(), cfg.model, prompt.length, jpeg.isNotEmpty(),
                     "OK", outcome.promptTokens, outcome.completionTokens,
                 )
                 return last
@@ -131,17 +131,17 @@ class PassExecutor(
             last = outcome
             when (outcome) {
                 is com.lumina.llm.LlmOutcome.RateLimited -> {
-                    sink.saveLedger(ledgerName(), cfg.model, prompt.length, jpeg != null,
+                    sink.saveLedger(ledgerName(), cfg.model, prompt.length, jpeg.isNotEmpty(),
                         "RateLimited", null, null)
                 }
                 is com.lumina.llm.LlmOutcome.Http -> {
                     // 4xx 无意义重试（限流除外）；直接出
-                    sink.saveLedger(ledgerName(), cfg.model, prompt.length, jpeg != null,
+                    sink.saveLedger(ledgerName(), cfg.model, prompt.length, jpeg.isNotEmpty(),
                         "Http_${outcome.code}", null, null)
                     if (outcome.code in 400..499) return outcome
                 }
                 is com.lumina.llm.LlmOutcome.NetworkTimeout -> {
-                    sink.saveLedger(ledgerName(), cfg.model, prompt.length, jpeg != null,
+                    sink.saveLedger(ledgerName(), cfg.model, prompt.length, jpeg.isNotEmpty(),
                         "NetworkTimeout", null, null)
                 }
                 else -> {}
